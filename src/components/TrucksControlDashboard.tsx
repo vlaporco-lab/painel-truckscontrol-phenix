@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -10,7 +10,9 @@ import {
   Info,
   LogOut,
   MapPin,
+  Pause,
   Radio,
+  RefreshCw,
   ShieldCheck,
   Truck,
 } from "lucide-react";
@@ -24,6 +26,8 @@ import type { DataMode, FleetMetadataRow } from "@/lib/types";
 
 type TabId = "fleet" | "idle" | "macros" | "health";
 
+const AUTO_REFRESH_INTERVAL_MS = 60_000;
+
 interface TrucksControlDashboardProps {
   initialMode: DataMode;
 }
@@ -34,6 +38,12 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
   const [nowBrt, setNowBrt] = useState<string>(() => formatBrtDisplayWithSeconds(new Date()));
   const [lastUpdatedIso, setLastUpdatedIso] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+
+  // Visibility-aware 60s auto-refresh state (pauses automatically when tab is hidden)
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [isAutoRefreshing, setIsAutoRefreshing] = useState(false);
+  const lastActivityRefreshMsRef = useRef<number>(Date.now());
 
   // Strictly in React memory (never persisted to localStorage or sessionStorage)
   const [auxMap, setAuxMap] = useState<Map<string, FleetMetadataRow>>(() => new Map());
@@ -46,6 +56,41 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
       setNowBrt(formatBrtDisplayWithSeconds(new Date()));
     }, 1000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!autoRefreshEnabled) {
+      setIsAutoRefreshing(false);
+      return;
+    }
+
+    const triggerIfVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      lastActivityRefreshMsRef.current = Date.now();
+      setRefreshTick((n) => n + 1);
+    };
+
+    const intervalId = setInterval(triggerIfVisible, AUTO_REFRESH_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastActivityRefreshMsRef.current >= AUTO_REFRESH_INTERVAL_MS
+      ) {
+        triggerIfVisible();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [autoRefreshEnabled]);
+
+  const handleUpdated = useCallback((iso: string) => {
+    setLastUpdatedIso(iso);
+    lastActivityRefreshMsRef.current = Date.now();
   }, []);
 
   const handleLogout = async () => {
@@ -131,7 +176,38 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
               </div>
             </div>
 
-            <div className="flex items-center gap-2 self-start lg:self-auto">
+            <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+              <button
+                type="button"
+                onClick={() => setAutoRefreshEnabled((prev) => !prev)}
+                aria-pressed={autoRefreshEnabled}
+                title={
+                  autoRefreshEnabled
+                    ? "Atualização automática a cada 60s ativa (pausa quando a aba está em segundo plano). Clique para pausar."
+                    : "Atualização automática pausada. Clique para retomar a cada 60s."
+                }
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                  autoRefreshEnabled
+                    ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
+                    : "bg-slate-100 text-slate-600 ring-1 ring-slate-200 hover:bg-slate-200/80"
+                }`}
+              >
+                {autoRefreshEnabled ? (
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isAutoRefreshing ? "animate-spin text-emerald-600" : ""}`}
+                  />
+                ) : (
+                  <Pause className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {autoRefreshEnabled
+                    ? isAutoRefreshing
+                      ? "Atualizando..."
+                      : "Auto 60s"
+                    : "Auto pausado"}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={handleLogout}
@@ -155,7 +231,10 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => {
+                    setActiveTab(tab.id);
+                    setIsAutoRefreshing(false);
+                  }}
                   className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
                     active
                       ? "bg-white text-slate-900 shadow-xs"
@@ -214,8 +293,10 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
         {activeTab === "fleet" && (
           <FleetLiveTab
             auxMap={auxMap}
+            refreshTick={refreshTick}
+            onAutoRefreshChange={setIsAutoRefreshing}
             onModeDetected={setMode}
-            onUpdated={setLastUpdatedIso}
+            onUpdated={handleUpdated}
             onPlatesDiscovered={handlePlatesDiscovered}
             onInspectMacros={handleInspectMacros}
           />
@@ -224,24 +305,30 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
         {activeTab === "idle" && (
           <IdleSpeedTab
             auxMap={auxMap}
+            refreshTick={refreshTick}
+            onAutoRefreshChange={setIsAutoRefreshing}
             onModeDetected={setMode}
-            onUpdated={setLastUpdatedIso}
+            onUpdated={handleUpdated}
           />
         )}
 
         {activeTab === "macros" && (
           <MacrosJourneyTab
             initialPlateFilter={inspectPlateForMacros}
+            refreshTick={refreshTick}
+            onAutoRefreshChange={setIsAutoRefreshing}
             onConsumeInitialPlate={() => setInspectPlateForMacros(null)}
             onModeDetected={setMode}
-            onUpdated={setLastUpdatedIso}
+            onUpdated={handleUpdated}
           />
         )}
 
         {activeTab === "health" && (
           <HealthCatalogsTab
+            refreshTick={refreshTick}
+            onAutoRefreshChange={setIsAutoRefreshing}
             onModeDetected={setMode}
-            onUpdated={setLastUpdatedIso}
+            onUpdated={handleUpdated}
           />
         )}
       </main>

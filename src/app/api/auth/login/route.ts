@@ -1,13 +1,12 @@
 import {
   applyFailureDelay,
-  checkLoginRateLimit,
-  clearLoginFailures,
+  checkGlobalLoginLockout,
+  clearGlobalLoginFailures,
   createSessionToken,
-  getClientIp,
   isHttpsRequest,
   isPasswordConfigured,
   jsonNoStore,
-  recordLoginFailure,
+  recordGlobalLoginFailure,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
   verifyCorporatePassword,
@@ -32,12 +31,21 @@ export async function POST(request: Request) {
     );
   }
 
-  const clientIp = getClientIp(request);
-  const limit = checkLoginRateLimit(clientIp);
+  // Global PostgreSQL-persisted lockout (fail-closed if DB is unavailable; never trusts IP headers)
+  let limit: { allowed: true } | { allowed: false; retryAfterSec: number };
+  try {
+    limit = await checkGlobalLoginLockout();
+  } catch {
+    return jsonNoStore(
+      { error: "Serviço de autenticação temporariamente indisponível. Tente novamente em instantes." },
+      { status: 503 }
+    );
+  }
+
   if (!limit.allowed) {
     const res = jsonNoStore(
       {
-        error: `Muitas tentativas inválidas para este endereço. Tente novamente em ${Math.ceil(
+        error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
           limit.retryAfterSec / 60
         )} minuto(s).`,
       },
@@ -58,12 +66,43 @@ export async function POST(request: Request) {
   }
 
   if (!password || !verifyCorporatePassword(password)) {
-    recordLoginFailure(clientIp);
-    await applyFailureDelay();
+    let failureState = { failedCount: 1, locked: false, retryAfterSec: 0 };
+    try {
+      failureState = await recordGlobalLoginFailure();
+    } catch {
+      return jsonNoStore(
+        { error: "Serviço de autenticação temporariamente indisponível. Tente novamente em instantes." },
+        { status: 503 }
+      );
+    }
+
+    await applyFailureDelay(failureState.failedCount);
+
+    if (failureState.locked) {
+      const res = jsonNoStore(
+        {
+          error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
+            failureState.retryAfterSec / 60
+          )} minuto(s).`,
+        },
+        { status: 429 }
+      );
+      res.headers.set("Retry-After", String(failureState.retryAfterSec));
+      return res;
+    }
+
     return jsonNoStore({ error: "Senha corporativa incorreta." }, { status: 401 });
   }
 
-  clearLoginFailures(clientIp);
+  try {
+    await clearGlobalLoginFailures();
+  } catch {
+    return jsonNoStore(
+      { error: "Serviço de autenticação temporariamente indisponível. Tente novamente em instantes." },
+      { status: 503 }
+    );
+  }
+
   const { token, exp } = createSessionToken();
   const res = jsonNoStore({ authenticated: true, expiresAt: exp });
   res.cookies.set({

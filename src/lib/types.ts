@@ -110,6 +110,8 @@ export interface IdleSpeedResponse {
   endIso: string;
   maxGapMinutes: number;
   generatedAtIso: string;
+  truncated?: boolean;
+  messageLimit?: number;
   kpis: IdleSpeedKpis;
   rows: IdleSpeedVehicleRow[];
 }
@@ -162,6 +164,8 @@ export interface MacrosJourneyResponse {
   startIso: string;
   endIso: string;
   generatedAtIso: string;
+  truncated?: boolean;
+  rowLimit?: number;
   stateDistribution: Array<{
     funcao: JourneyFunction | "Sem macro no período";
     count: number;

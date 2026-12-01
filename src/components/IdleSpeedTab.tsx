@@ -39,6 +39,8 @@ import type {
 
 interface IdleSpeedTabProps {
   auxMap: Map<string, FleetMetadataRow>;
+  refreshTick?: number;
+  onAutoRefreshChange?: (refreshing: boolean) => void;
   onModeDetected: (mode: DataMode) => void;
   onUpdated: (iso: string) => void;
 }
@@ -52,7 +54,13 @@ type SortKey =
   | "maxSpeedKmh"
   | "deltaOdmKm";
 
-export function IdleSpeedTab({ auxMap, onModeDetected, onUpdated }: IdleSpeedTabProps) {
+export function IdleSpeedTab({
+  auxMap,
+  refreshTick = 0,
+  onAutoRefreshChange,
+  onModeDetected,
+  onUpdated,
+}: IdleSpeedTabProps) {
   const initialRange = useRef(getBrtPresetRange("today"));
   const [preset, setPreset] = useState<BrtPresetKey | "custom">("today");
   const [startLocal, setStartLocal] = useState(initialRange.current.startLocal);
@@ -69,17 +77,36 @@ export function IdleSpeedTab({ auxMap, onModeDetected, onUpdated }: IdleSpeedTab
   const [sortKey, setSortKey] = useState<SortKey>("idleSeconds");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
+  const inFlightRef = useRef(false);
+  const lastHandledTickRef = useRef(refreshTick);
+  const presetRef = useRef(preset);
+  const startLocalRef = useRef(startLocal);
+  const endLocalRef = useRef(endLocal);
+  presetRef.current = preset;
+  startLocalRef.current = startLocal;
+  endLocalRef.current = endLocal;
+
   const fetchIdleSpeed = useCallback(
-    async (startOverride?: string, endOverride?: string) => {
-      setError(null);
-      const startIso = datetimeLocalBrtToIso(startOverride ?? startLocal);
-      const endIso = datetimeLocalBrtToIso(endOverride ?? endLocal);
+    async (startOverride?: string, endOverride?: string, opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (silent && inFlightRef.current) return;
+
+      const startIso = datetimeLocalBrtToIso(startOverride ?? startLocalRef.current);
+      const endIso = datetimeLocalBrtToIso(endOverride ?? endLocalRef.current);
       if (!startIso || !endIso) {
-        setError("Informe datas válidas em horário de Brasília (BRT).");
+        if (!silent) {
+          setError("Informe datas válidas em horário de Brasília (BRT).");
+        }
         return;
       }
 
-      setLoading(true);
+      inFlightRef.current = true;
+      if (silent) {
+        onAutoRefreshChange?.(true);
+      } else {
+        setError(null);
+        setLoading(true);
+      }
       try {
         const qs = new URLSearchParams({ start: startIso, end: endIso });
         const res = await fetch(`/api/idle-speed?${qs.toString()}`, { cache: "no-store" });
@@ -89,24 +116,50 @@ export function IdleSpeedTab({ auxMap, onModeDetected, onUpdated }: IdleSpeedTab
         }
         const json = (await res.json()) as IdleSpeedResponse & { error?: string };
         if (!res.ok) {
-          setError(json.error || "Não foi possível calcular motor ligado parado.");
+          if (!silent) {
+            setError(json.error || "Não foi possível calcular motor ligado parado.");
+          }
           return;
         }
         setData(json);
         onModeDetected(json.mode);
         onUpdated(json.generatedAtIso);
       } catch {
-        setError("Erro de comunicação ao consultar motor ligado parado.");
+        if (!silent) {
+          setError("Erro de comunicação ao consultar motor ligado parado.");
+        }
       } finally {
-        setLoading(false);
+        inFlightRef.current = false;
+        if (silent) {
+          onAutoRefreshChange?.(false);
+        } else {
+          setLoading(false);
+        }
       }
     },
-    [startLocal, endLocal, onModeDetected, onUpdated]
+    [onAutoRefreshChange, onModeDetected, onUpdated]
   );
 
   useEffect(() => {
     void fetchIdleSpeed(initialRange.current.startLocal, initialRange.current.endLocal);
   }, [fetchIdleSpeed]);
+
+  useEffect(() => {
+    if (refreshTick !== lastHandledTickRef.current) {
+      lastHandledTickRef.current = refreshTick;
+      const activePreset = presetRef.current;
+      if (activePreset === "today" || activePreset === "last6h" || activePreset === "last7d") {
+        const fresh = getBrtPresetRange(activePreset);
+        if (typeof document === "undefined" || document.activeElement?.tagName !== "INPUT") {
+          setStartLocal(fresh.startLocal);
+          setEndLocal(fresh.endLocal);
+        }
+        void fetchIdleSpeed(fresh.startLocal, fresh.endLocal, { silent: true });
+      } else {
+        void fetchIdleSpeed(startLocalRef.current, endLocalRef.current, { silent: true });
+      }
+    }
+  }, [refreshTick, fetchIdleSpeed]);
 
   const applyPreset = (key: BrtPresetKey) => {
     const r = getBrtPresetRange(key);
@@ -324,6 +377,14 @@ export function IdleSpeedTab({ auxMap, onModeDetected, onUpdated }: IdleSpeedTab
       </section>
 
       {/* KPIs Consolidados */}
+      {data?.truncated && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+          O período selecionado excedeu o limite de{" "}
+          <strong>{(data.messageLimit ?? 50_000).toLocaleString("pt-BR")} mensagens</strong> por consulta.
+          Os indicadores exibidos são parciais — reduza a janela de datas para cobertura completa.
+        </div>
+      )}
+
       <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <SummaryCard
           label="Total Motor Ligado Parado"

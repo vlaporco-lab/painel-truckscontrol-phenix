@@ -22,9 +22,25 @@ export async function POST(request: Request) {
   }
 
   const rawToken = extractSessionCookieFromRequest(request);
-  await revokeSessionToken(rawToken);
+  let revoked = false;
+  try {
+    await revokeSessionToken(rawToken);
+    revoked = true;
+  } catch {
+    revoked = false;
+  }
 
-  const res = jsonNoStore({ authenticated: false, revoked: true });
+  const res = revoked
+    ? jsonNoStore({ authenticated: false, revoked: true })
+    : jsonNoStore(
+        {
+          authenticated: false,
+          revoked: false,
+          error: "Não foi possível confirmar a revogação da sessão no banco de dados.",
+        },
+        { status: 503 }
+      );
+
   res.cookies.set({
     name: SESSION_COOKIE_NAME,
     value: "",

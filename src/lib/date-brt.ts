@@ -160,3 +160,44 @@ export function formatNumBr(value: number, decimals = 2): string {
     maximumFractionDigits: decimals,
   });
 }
+
+export const MAX_QUERY_RANGE_DAYS = 31;
+export const MAX_QUERY_RANGE_MS = MAX_QUERY_RANGE_DAYS * 24 * 60 * 60 * 1000;
+export const MAX_IDLE_SPEED_MESSAGES = 50_000;
+export const MAX_MACRO_FEED_ROWS = 1_000;
+
+export function validateQueryDateRange(
+  startRaw: string,
+  endRaw: string,
+  maxRangeDays: number = MAX_QUERY_RANGE_DAYS
+): { ok: true; startDate: Date; endDate: Date } | { ok: false; error: string } {
+  const startDate = new Date(startRaw);
+  const endDate = new Date(endRaw);
+
+  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || endDate < startDate) {
+    return {
+      ok: false,
+      error: "Janela de datas inválida. Informe início e fim válidos em BRT.",
+    };
+  }
+
+  const maxRangeMs = maxRangeDays * 24 * 60 * 60 * 1000;
+  if (endDate.getTime() - startDate.getTime() > maxRangeMs) {
+    return {
+      ok: false,
+      error: `O intervalo máximo permitido por consulta é de ${maxRangeDays} dias.`,
+    };
+  }
+
+  return { ok: true, startDate, endDate };
+}
+
+export function applyRowLimit<T>(
+  rows: T[],
+  maxRows: number
+): { items: T[]; truncated: boolean } {
+  if (rows.length > maxRows) {
+    return { items: rows.slice(0, maxRows), truncated: true };
+  }
+  return { items: rows, truncated: false };
+}

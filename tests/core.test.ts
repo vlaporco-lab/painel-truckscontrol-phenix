@@ -13,6 +13,24 @@ import {
 } from "../src/lib/truckscontrol.ts";
 import { decodeDMac, PHENIX_17_MACROS, resolveJourneyFunction } from "../src/lib/phenix-macros.ts";
 import { maskDriverName, normalizeSinglePlate, parsePastedPlates } from "../src/lib/plate-utils.ts";
+import {
+  applyRowLimit,
+  MAX_IDLE_SPEED_MESSAGES,
+  MAX_QUERY_RANGE_DAYS,
+  validateQueryDateRange,
+} from "../src/lib/date-brt.ts";
+import {
+  checkGlobalLoginLockout,
+  clearGlobalLoginFailures,
+  createSessionToken,
+  MAX_GLOBAL_LOGIN_FAILURES,
+  parseAndVerifySignature,
+  recordGlobalLoginFailure,
+  revokeSessionToken,
+  verifyCronBearer,
+  verifyCsrfHeaders,
+  verifySessionToken,
+} from "../src/lib/auth.ts";
 import { sql, withTrySyncLock } from "../src/lib/db.ts";
 import {
   getCriticalSyncWarning,
@@ -551,5 +569,161 @@ test("extractXmlFromBuffer: ZIP .NET SharpZipLib (ZIP64 0xFFFFFFFF sem locator),
     const res = extractXmlFromBuffer(zipBuf);
     assert.equal(res.format, "zip");
     assert.equal(res.xml, xmlText);
+  }
+});
+
+test("Segurança 1: lockout global persistido no banco independente de IP headers", async () => {
+  const testScope = "test_global_lockout_scope";
+  await clearGlobalLoginFailures(testScope);
+
+  const initial = await checkGlobalLoginLockout(testScope);
+  assert.equal(initial.allowed, true);
+
+  for (let i = 1; i < MAX_GLOBAL_LOGIN_FAILURES; i++) {
+    const res = await recordGlobalLoginFailure(testScope);
+    assert.equal(res.failedCount, i);
+    assert.equal(res.locked, false);
+    const check = await checkGlobalLoginLockout(testScope);
+    assert.equal(check.allowed, true);
+  }
+
+  // 5th consecutive failure triggers persistent global lockout
+  const tripped = await recordGlobalLoginFailure(testScope);
+  assert.equal(tripped.failedCount, MAX_GLOBAL_LOGIN_FAILURES);
+  assert.equal(tripped.locked, true);
+  assert.ok(tripped.retryAfterSec > 0);
+
+  const blocked = await checkGlobalLoginLockout(testScope);
+  assert.equal(blocked.allowed, false);
+  if (!blocked.allowed) {
+    assert.ok(blocked.retryAfterSec > 0);
+  }
+
+  // Clearing lockout restores access
+  await clearGlobalLoginFailures(testScope);
+  const restored = await checkGlobalLoginLockout(testScope);
+  assert.equal(restored.allowed, true);
+});
+
+test("Segurança 2 e 3: token sem hash da senha no payload, rotação de senha e revogação fail-closed", async () => {
+  const prevPassword = process.env.PANEL_ACCESS_PASSWORD;
+  try {
+    process.env.PANEL_ACCESS_PASSWORD = "SenhaCorporativaTeste!2026";
+    const { token, jti } = createSessionToken();
+
+    // Payload MUST contain strictly jti, iat, exp — zero password hash/fingerprint
+    const [encodedPayload] = token.split(".");
+    assert.ok(encodedPayload);
+    const decodedPayload = JSON.parse(
+      Buffer.from(encodedPayload, "base64url").toString("utf8")
+    ) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(decodedPayload).sort(), ["exp", "iat", "jti"]);
+    assert.equal("pw" in decodedPayload, false);
+
+    // Valid token verifies against DB
+    const verified = await verifySessionToken(token);
+    assert.ok(verified);
+    assert.equal(verified.jti, jti);
+
+    // Fail-closed: if revocation DB lookup throws, session MUST be rejected
+    const failClosed = await verifySessionToken(token, async () => {
+      throw new Error("Simulated PostgreSQL outage");
+    });
+    assert.equal(failClosed, null);
+
+    // Revoking persists in tc_revoked_sessions and immediately invalidates the token
+    await revokeSessionToken(token);
+    const afterRevoke = await verifySessionToken(token);
+    assert.equal(afterRevoke, null);
+
+    // Changing PANEL_ACCESS_PASSWORD invalidates existing tokens via derived HMAC key
+    const fresh = createSessionToken();
+    assert.ok(parseAndVerifySignature(fresh.token));
+    process.env.PANEL_ACCESS_PASSWORD = "NovaSenhaRotacionada!2026";
+    assert.equal(parseAndVerifySignature(fresh.token), null);
+  } finally {
+    if (prevPassword === undefined) {
+      delete process.env.PANEL_ACCESS_PASSWORD;
+    } else {
+      process.env.PANEL_ACCESS_PASSWORD = prevPassword;
+    }
+  }
+});
+
+test("Segurança 4: limite máximo de 31 dias e teto de 50.000 linhas com truncated", () => {
+  const validRange = validateQueryDateRange(
+    "2026-11-01T00:00:00-03:00",
+    "2026-12-01T23:59:59-03:00"
+  );
+  assert.equal(validRange.ok, true);
+
+  const tooWide = validateQueryDateRange(
+    "2026-10-01T00:00:00-03:00",
+    "2026-12-01T00:00:00-03:00"
+  );
+  assert.equal(tooWide.ok, false);
+  if (!tooWide.ok) {
+    assert.ok(tooWide.error.includes(`${MAX_QUERY_RANGE_DAYS} dias`));
+  }
+
+  const inverted = validateQueryDateRange(
+    "2026-12-02T00:00:00-03:00",
+    "2026-12-01T00:00:00-03:00"
+  );
+  assert.equal(inverted.ok, false);
+
+  assert.equal(MAX_IDLE_SPEED_MESSAGES, 50_000);
+  const withinCap = applyRowLimit([1, 2, 3], 3);
+  assert.equal(withinCap.truncated, false);
+  assert.deepEqual(withinCap.items, [1, 2, 3]);
+
+  const overCap = applyRowLimit([1, 2, 3, 4], 3);
+  assert.equal(overCap.truncated, true);
+  assert.deepEqual(overCap.items, [1, 2, 3]);
+});
+
+test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", () => {
+  const prevSecret = process.env.TC_CRON_SECRET;
+  try {
+    process.env.TC_CRON_SECRET = "cron-secret-phenix-24h-xyz";
+
+    // Server-to-server cron request WITHOUT browser CSRF headers must pass Bearer check
+    const cronReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
+      method: "POST",
+      headers: { Authorization: "Bearer cron-secret-phenix-24h-xyz" },
+    });
+    assert.equal(verifyCronBearer(cronReq), true);
+
+    const wrongCronReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
+      method: "POST",
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    assert.equal(verifyCronBearer(wrongCronReq), false);
+
+    // Browser CSRF guard accepts X-Phenix-Request: 1 without comparing Origin to internal Host
+    const browserOk = new Request("http://127.0.0.1:3000/api/sync", {
+      method: "POST",
+      headers: {
+        "X-Phenix-Request": "1",
+        Origin: "https://frota-truckscontrol.apps.grok.bot",
+        "Sec-Fetch-Site": "same-origin",
+      },
+    });
+    assert.equal(verifyCsrfHeaders(browserOk).ok, true);
+
+    const browserCrossSite = new Request("http://127.0.0.1:3000/api/sync", {
+      method: "POST",
+      headers: {
+        "X-Phenix-Request": "1",
+        "Sec-Fetch-Site": "cross-site",
+      },
+    });
+    assert.equal(verifyCsrfHeaders(browserCrossSite).ok, false);
+  } finally {
+    if (prevSecret === undefined) {
+      delete process.env.TC_CRON_SECRET;
+    } else {
+      process.env.TC_CRON_SECRET = prevSecret;
+    }
   }
 });

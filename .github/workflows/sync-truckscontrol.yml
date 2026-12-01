@@ -1,0 +1,68 @@
+name: Sync TrucksControl 24h
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: sync-truckscontrol
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trigger TrucksControl read-only sync
+        env:
+          TC_CRON_SECRET: ${{ secrets.TC_CRON_SECRET }}
+          SYNC_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/sync
+        run: |
+          set -euo pipefail
+
+          if [ -z "${TC_CRON_SECRET}" ]; then
+            echo "Erro: secret TC_CRON_SECRET não configurado no repositório." >&2
+            exit 1
+          fi
+
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+
+          HTTP_CODE="$(
+            curl -sS -o "${BODY_FILE}" -w "%{http_code}" \
+              --max-time 65 \
+              -X POST \
+              -H "Authorization: Bearer ${TC_CRON_SECRET}" \
+              -H "Accept: application/json" \
+              "${SYNC_ENDPOINT}"
+          )"
+
+          echo "Sync HTTP status: ${HTTP_CODE}"
+
+          if [ "${HTTP_CODE}" -ne 200 ]; then
+            echo "Falha na sincronização (HTTP ${HTTP_CODE})." >&2
+            exit 1
+          fi
+
+          python3 - "${BODY_FILE}" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          summary = {
+              "ok": bool(data.get("ok")),
+              "mode": data.get("mode"),
+              "lockAcquired": bool(data.get("lockAcquired")),
+              "fleetGateOpen": bool(data.get("fleetGateOpen")),
+              "ranCount": len(data.get("ran") or []),
+              "skippedCount": len(data.get("skipped") or []),
+              "errorsCount": len(data.get("errors") or []),
+              "messagesInserted": int(data.get("messagesInserted") or 0),
+          }
+          print("Sync summary:", json.dumps(summary, ensure_ascii=False))
+          PY

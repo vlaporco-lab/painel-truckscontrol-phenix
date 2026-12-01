@@ -27,6 +27,8 @@ import type {
 
 interface MacrosJourneyTabProps {
   initialPlateFilter: string | null;
+  refreshTick?: number;
+  onAutoRefreshChange?: (refreshing: boolean) => void;
   onConsumeInitialPlate: () => void;
   onModeDetected: (mode: DataMode) => void;
   onUpdated: (iso: string) => void;
@@ -45,6 +47,8 @@ const FUNC_BADGE_MAP: Record<JourneyFunction | "Sem macro no período", string> 
 
 export function MacrosJourneyTab({
   initialPlateFilter,
+  refreshTick = 0,
+  onAutoRefreshChange,
   onConsumeInitialPlate,
   onModeDetected,
   onUpdated,
@@ -63,6 +67,15 @@ export function MacrosJourneyTab({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const inFlightRef = useRef(false);
+  const lastHandledTickRef = useRef(refreshTick);
+  const presetRef = useRef(preset);
+  const startLocalRef = useRef(startLocal);
+  const endLocalRef = useRef(endLocal);
+  presetRef.current = preset;
+  startLocalRef.current = startLocal;
+  endLocalRef.current = endLocal;
+
   useEffect(() => {
     if (initialPlateFilter) {
       setPlateFilter(initialPlateFilter);
@@ -71,16 +84,26 @@ export function MacrosJourneyTab({
   }, [initialPlateFilter, onConsumeInitialPlate]);
 
   const fetchMacros = useCallback(
-    async (startOverride?: string, endOverride?: string) => {
-      setError(null);
-      const startIso = datetimeLocalBrtToIso(startOverride ?? startLocal);
-      const endIso = datetimeLocalBrtToIso(endOverride ?? endLocal);
+    async (startOverride?: string, endOverride?: string, opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (silent && inFlightRef.current) return;
+
+      const startIso = datetimeLocalBrtToIso(startOverride ?? startLocalRef.current);
+      const endIso = datetimeLocalBrtToIso(endOverride ?? endLocalRef.current);
       if (!startIso || !endIso) {
-        setError("Informe datas válidas em BRT.");
+        if (!silent) {
+          setError("Informe datas válidas em BRT.");
+        }
         return;
       }
 
-      setLoading(true);
+      inFlightRef.current = true;
+      if (silent) {
+        onAutoRefreshChange?.(true);
+      } else {
+        setError(null);
+        setLoading(true);
+      }
       try {
         const qs = new URLSearchParams({ start: startIso, end: endIso });
         const res = await fetch(`/api/macros?${qs.toString()}`, { cache: "no-store" });
@@ -90,24 +113,50 @@ export function MacrosJourneyTab({
         }
         const json = (await res.json()) as MacrosJourneyResponse & { error?: string };
         if (!res.ok) {
-          setError(json.error || "Não foi possível carregar macros e jornada.");
+          if (!silent) {
+            setError(json.error || "Não foi possível carregar macros e jornada.");
+          }
           return;
         }
         setData(json);
         onModeDetected(json.mode);
         onUpdated(json.generatedAtIso);
       } catch {
-        setError("Erro de comunicação ao consultar macros.");
+        if (!silent) {
+          setError("Erro de comunicação ao consultar macros.");
+        }
       } finally {
-        setLoading(false);
+        inFlightRef.current = false;
+        if (silent) {
+          onAutoRefreshChange?.(false);
+        } else {
+          setLoading(false);
+        }
       }
     },
-    [startLocal, endLocal, onModeDetected, onUpdated]
+    [onAutoRefreshChange, onModeDetected, onUpdated]
   );
 
   useEffect(() => {
     void fetchMacros(initialRange.current.startLocal, initialRange.current.endLocal);
   }, [fetchMacros]);
+
+  useEffect(() => {
+    if (refreshTick !== lastHandledTickRef.current) {
+      lastHandledTickRef.current = refreshTick;
+      const activePreset = presetRef.current;
+      if (activePreset === "today" || activePreset === "last6h" || activePreset === "last7d") {
+        const fresh = getBrtPresetRange(activePreset);
+        if (typeof document === "undefined" || document.activeElement?.tagName !== "INPUT") {
+          setStartLocal(fresh.startLocal);
+          setEndLocal(fresh.endLocal);
+        }
+        void fetchMacros(fresh.startLocal, fresh.endLocal, { silent: true });
+      } else {
+        void fetchMacros(startLocalRef.current, endLocalRef.current, { silent: true });
+      }
+    }
+  }, [refreshTick, fetchMacros]);
 
   const applyPreset = (key: BrtPresetKey) => {
     const r = getBrtPresetRange(key);

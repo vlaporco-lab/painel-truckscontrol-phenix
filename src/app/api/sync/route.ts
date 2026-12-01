@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 export async function POST(request: Request) {
-  // Option 1: External 24/7 cron authenticated with TC_CRON_SECRET Bearer token
+  // Option 1: External 24/7 cron authenticated with TC_CRON_SECRET Bearer token (server-to-server, no browser CSRF)
   const isCron = verifyCronBearer(request);
 
   if (!isCron) {
@@ -30,7 +30,14 @@ export async function POST(request: Request) {
     return jsonNoStore({
       ok: true,
       authSource: isCron ? "cron" : "session",
-      ...result,
+      mode: result.mode,
+      executedAtIso: result.executedAtIso,
+      lockAcquired: result.lockAcquired,
+      fleetGateOpen: result.fleetGateOpen,
+      ran: result.ran,
+      skipped: result.skipped,
+      errors: result.errors.map((e) => ({ endpoint: e.endpoint, code: e.code })),
+      messagesInserted: result.messagesInserted,
     });
   } catch {
     return jsonNoStore(

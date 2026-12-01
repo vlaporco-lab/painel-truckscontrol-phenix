@@ -15,6 +15,9 @@ export async function resolve(specifier, context, nextResolve) {
         return { url: base.href, shortCircuit: true };
       }
     }
+    if (specifier.startsWith("next/") && !specifier.endsWith(".js")) {
+      return await nextResolve(specifier + ".js", context);
+    }
     throw err;
   }
 }

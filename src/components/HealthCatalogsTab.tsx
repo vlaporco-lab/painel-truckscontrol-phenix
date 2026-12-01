@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -18,45 +18,80 @@ import { formatBrtDisplayWithSeconds, formatNumBr } from "@/lib/date-brt";
 import type { DataMode, HealthCatalogsResponse } from "@/lib/types";
 
 interface HealthCatalogsTabProps {
+  refreshTick?: number;
+  onAutoRefreshChange?: (refreshing: boolean) => void;
   onModeDetected: (mode: DataMode) => void;
   onUpdated: (iso: string) => void;
 }
 
-export function HealthCatalogsTab({ onModeDetected, onUpdated }: HealthCatalogsTabProps) {
+export function HealthCatalogsTab({
+  refreshTick = 0,
+  onAutoRefreshChange,
+  onModeDetected,
+  onUpdated,
+}: HealthCatalogsTabProps) {
   const [data, setData] = useState<HealthCatalogsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [macroSearch, setMacroSearch] = useState("");
+  const inFlightRef = useRef(false);
+  const lastHandledTickRef = useRef(refreshTick);
 
-  const loadHealth = useCallback(async () => {
-    setError(null);
-    setLoading(true);
-    try {
-      const res = await fetch("/api/health", { cache: "no-store" });
-      if (res.status === 401) {
-        window.location.reload();
-        return;
+  const loadHealth = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (silent && inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (silent) {
+        onAutoRefreshChange?.(true);
+      } else {
+        setError(null);
+        setLoading(true);
       }
-      const json = (await res.json()) as HealthCatalogsResponse & { error?: string };
-      if (!res.ok) {
-        setError(json.error || "Não foi possível carregar o status da integração.");
-        return;
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (res.status === 401) {
+          window.location.reload();
+          return;
+        }
+        const json = (await res.json()) as HealthCatalogsResponse & { error?: string };
+        if (!res.ok) {
+          if (!silent) {
+            setError(json.error || "Não foi possível carregar o status da integração.");
+          }
+          return;
+        }
+        setData(json);
+        onModeDetected(json.mode);
+        onUpdated(json.serverTimeBrtIso);
+      } catch {
+        if (!silent) {
+          setError("Erro de rede ao consultar saúde da integração.");
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (silent) {
+          onAutoRefreshChange?.(false);
+        } else {
+          setLoading(false);
+        }
       }
-      setData(json);
-      onModeDetected(json.mode);
-      onUpdated(json.serverTimeBrtIso);
-    } catch {
-      setError("Erro de rede ao consultar saúde da integração.");
-    } finally {
-      setLoading(false);
-    }
-  }, [onModeDetected, onUpdated]);
+    },
+    [onAutoRefreshChange, onModeDetected, onUpdated]
+  );
 
   useEffect(() => {
     void loadHealth();
   }, [loadHealth]);
+
+  useEffect(() => {
+    if (refreshTick !== lastHandledTickRef.current) {
+      lastHandledTickRef.current = refreshTick;
+      void loadHealth({ silent: true });
+    }
+  }, [refreshTick, loadHealth]);
 
   const handleSyncNow = async () => {
     if (syncing) return;

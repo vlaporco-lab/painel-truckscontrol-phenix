@@ -6,31 +6,22 @@ import { sql } from "./db";
 export const SESSION_COOKIE_NAME = "phenix_tc_session";
 export const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60; // 12 hours
 
-const MAX_LOGIN_FAILURES_PER_IP = 5;
-const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const LOGIN_FAILURE_DELAY_MS = 350;
+export const GLOBAL_AUTH_LOCKOUT_SCOPE = "panel_password_global";
+export const MAX_GLOBAL_LOGIN_FAILURES = 5;
+export const LOGIN_WINDOW_SECONDS = 15 * 60; // 15 minutes
+export const LOGIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+const BASE_LOGIN_FAILURE_DELAY_MS = 350;
+const SIGNING_KEY_SALT = "phenix-tc-session-kdf-v2";
 
-interface SessionPayload {
+export interface SessionPayload {
   jti: string;
   iat: number;
   exp: number;
-  pw: string;
 }
 
 const globalAuthState = globalThis as unknown as {
-  __tcRevokedJtis?: Map<string, number>;
-  __tcIpFailures?: Map<string, number[]>;
+  __tcDerivedKeyCache?: { keyHashHex: string; signingKey: Buffer };
 };
-
-function getRevokedCache(): Map<string, number> {
-  globalAuthState.__tcRevokedJtis ??= new Map<string, number>();
-  return globalAuthState.__tcRevokedJtis;
-}
-
-function getIpFailuresMap(): Map<string, number[]> {
-  globalAuthState.__tcIpFailures ??= new Map<string, number[]>();
-  return globalAuthState.__tcIpFailures;
-}
 
 function getConfiguredPassword(): string {
   return process.env.PANEL_ACCESS_PASSWORD?.trim() ?? "";
@@ -58,19 +49,25 @@ export function verifyCorporatePassword(input: string): boolean {
   return timingSafeEqualsSecret(input, configured);
 }
 
+/**
+ * Derives a deterministic 32-byte HMAC signing key from PANEL_ACCESS_PASSWORD using scrypt.
+ * Changing PANEL_ACCESS_PASSWORD automatically invalidates all existing session cookies
+ * without placing any password hash/fingerprint in the token payload.
+ */
 function deriveSigningKey(password: string): Buffer {
-  return crypto
-    .createHmac("sha256", "phenix-tc-session-key-v1")
-    .update(password, "utf8")
-    .digest();
-}
+  const keyHashHex = sha256Buffer(password).toString("hex");
+  const cached = globalAuthState.__tcDerivedKeyCache;
+  if (cached && cached.keyHashHex === keyHashHex) {
+    return cached.signingKey;
+  }
 
-function computePasswordFingerprint(password: string): string {
-  return crypto
-    .createHash("sha256")
-    .update(`phenix-tc-pw:${password}`, "utf8")
-    .digest("hex")
-    .slice(0, 16);
+  const signingKey = crypto.scryptSync(password, SIGNING_KEY_SALT, 32, {
+    N: 16384,
+    r: 8,
+    p: 1,
+  });
+  globalAuthState.__tcDerivedKeyCache = { keyHashHex, signingKey };
+  return signingKey;
 }
 
 function signTokenPayload(encodedPayload: string, password: string): string {
@@ -92,7 +89,6 @@ export function createSessionToken(): { token: string; jti: string; exp: number 
     jti,
     iat: nowSec,
     exp,
-    pw: computePasswordFingerprint(password),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = signTokenPayload(encoded, password);
@@ -121,8 +117,7 @@ export function parseAndVerifySignature(token: string): SessionPayload | null {
     if (
       typeof parsed.jti !== "string" ||
       typeof parsed.iat !== "number" ||
-      typeof parsed.exp !== "number" ||
-      typeof parsed.pw !== "string"
+      typeof parsed.exp !== "number"
     ) {
       return null;
     }
@@ -130,67 +125,63 @@ export function parseAndVerifySignature(token: string): SessionPayload | null {
     const nowSec = Math.floor(Date.now() / 1000);
     if (parsed.exp <= nowSec) return null;
 
-    // Auto-invalidate whenever PANEL_ACCESS_PASSWORD changes
-    if (parsed.pw !== computePasswordFingerprint(password)) {
-      return null;
-    }
-
-    return parsed as SessionPayload;
+    return { jti: parsed.jti, iat: parsed.iat, exp: parsed.exp };
   } catch {
     return null;
   }
 }
 
-async function isJtiRevoked(jti: string): Promise<boolean> {
-  const cache = getRevokedCache();
-  const nowMs = Date.now();
-  const cachedExp = cache.get(jti);
-  if (cachedExp !== undefined) {
-    if (cachedExp > nowMs) return true;
-    cache.delete(jti);
-  }
+export type RevocationLookupFn = (jti: string) => Promise<boolean>;
 
-  try {
-    const rows = await sql<{ jti: string }>(
-      "SELECT jti FROM tc_revoked_sessions WHERE jti = $1 AND expires_at > NOW() LIMIT 1",
-      [jti]
-    );
-    if (rows.length > 0) {
-      cache.set(jti, nowMs + 60 * 60 * 1000);
-      return true;
-    }
-  } catch {
-    // Fallback to memory cache if DB is momentarily unreachable
-  }
-  return false;
+async function defaultIsJtiRevokedInDb(jti: string): Promise<boolean> {
+  const rows = await sql<{ jti: string }>(
+    "SELECT jti FROM tc_revoked_sessions WHERE jti = $1 AND expires_at > NOW() LIMIT 1",
+    [jti]
+  );
+  return rows.length > 0;
 }
 
+/**
+ * Checks whether a session JTI has been revoked in PostgreSQL.
+ * Strictly FAIL-CLOSED: any database error treats the session as revoked/invalid.
+ */
+async function isJtiRevoked(
+  jti: string,
+  lookup: RevocationLookupFn = defaultIsJtiRevokedInDb
+): Promise<boolean> {
+  try {
+    return await lookup(jti);
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Persists session revocation in PostgreSQL. Throws if persistence fails so the caller
+ * never silently reports logout revocation as succeeded when the DB is unavailable.
+ */
 export async function revokeSessionToken(token: string | undefined): Promise<void> {
   if (!token) return;
   const payload = parseAndVerifySignature(token);
   if (!payload) return;
 
-  const expiresAtMs = payload.exp * 1000;
-  getRevokedCache().set(payload.jti, expiresAtMs);
-
-  try {
-    await sql(
-      `INSERT INTO tc_revoked_sessions (jti, expires_at)
-       VALUES ($1, to_timestamp($2))
-       ON CONFLICT (jti) DO NOTHING`,
-      [payload.jti, payload.exp]
-    );
-    await sql("DELETE FROM tc_revoked_sessions WHERE expires_at <= NOW()");
-  } catch {
-    // Memory revocation already recorded
-  }
+  await sql(
+    `INSERT INTO tc_revoked_sessions (jti, expires_at)
+     VALUES ($1, to_timestamp($2))
+     ON CONFLICT (jti) DO NOTHING`,
+    [payload.jti, payload.exp]
+  );
+  await sql("DELETE FROM tc_revoked_sessions WHERE expires_at <= NOW()").catch(() => {});
 }
 
-export async function verifySessionToken(token: string | undefined): Promise<SessionPayload | null> {
+export async function verifySessionToken(
+  token: string | undefined,
+  revocationLookup?: RevocationLookupFn
+): Promise<SessionPayload | null> {
   if (!token) return null;
   const payload = parseAndVerifySignature(token);
   if (!payload) return null;
-  if (await isJtiRevoked(payload.jti)) return null;
+  if (await isJtiRevoked(payload.jti, revocationLookup)) return null;
   return payload;
 }
 
@@ -269,67 +260,107 @@ export function verifyCsrfHeaders(request: Request): { ok: true } | { ok: false;
 }
 
 /**
- * Extracts client IP from edge proxy headers without relying on spoofable client input.
- * Per-IP rate limiting has NO global cap to avoid cross-IP DoS.
+ * Checks global PostgreSQL-persisted login lockout (shared across all serverless instances).
+ * Does NOT trust client-supplied IP headers. Throws if the DB is unavailable (fail-closed).
  */
-export function getClientIp(request: Request): string {
-  const edgeCandidates = [
-    request.headers.get("x-vercel-forwarded-for"),
-    request.headers.get("cf-connecting-ip"),
-    request.headers.get("x-real-ip"),
-    request.headers.get("x-forwarded-for"),
-  ];
-  for (const raw of edgeCandidates) {
-    if (!raw) continue;
-    const first = raw.split(",")[0]?.trim();
-    if (first) return first.slice(0, 64);
-  }
-  return "local-client";
-}
+export async function checkGlobalLoginLockout(
+  scopeKey: string = GLOBAL_AUTH_LOCKOUT_SCOPE
+): Promise<{ allowed: true } | { allowed: false; retryAfterSec: number }> {
+  const rows = await sql<{ locked_until: string | null }>(
+    `SELECT locked_until::text
+     FROM tc_auth_lockout
+     WHERE scope_key = $1
+     LIMIT 1`,
+    [scopeKey]
+  );
 
-export function checkLoginRateLimit(ip: string): { allowed: true } | { allowed: false; retryAfterSec: number } {
-  const map = getIpFailuresMap();
-  const now = Date.now();
-  const cutoff = now - LOGIN_WINDOW_MS;
-  const recent = (map.get(ip) ?? []).filter((ts) => ts > cutoff);
-
-  if (recent.length === 0) {
-    map.delete(ip);
-    return { allowed: true };
-  }
-
-  map.set(ip, recent);
-  if (recent.length >= MAX_LOGIN_FAILURES_PER_IP) {
-    const oldestInWindow = recent[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + LOGIN_WINDOW_MS - now) / 1000));
-    return { allowed: false, retryAfterSec };
+  const lockedUntil = rows[0]?.locked_until;
+  if (lockedUntil) {
+    const lockedMs = new Date(lockedUntil).getTime();
+    const nowMs = Date.now();
+    if (Number.isFinite(lockedMs) && lockedMs > nowMs) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((lockedMs - nowMs) / 1000)),
+      };
+    }
   }
 
   return { allowed: true };
 }
 
-export function recordLoginFailure(ip: string): void {
-  const map = getIpFailuresMap();
-  const now = Date.now();
-  const cutoff = now - LOGIN_WINDOW_MS;
-  const recent = (map.get(ip) ?? []).filter((ts) => ts > cutoff);
-  recent.push(now);
-  map.set(ip, recent);
+/**
+ * Atomically records a failed login attempt in PostgreSQL under the global scope.
+ * After MAX_GLOBAL_LOGIN_FAILURES within LOGIN_WINDOW_SECONDS, locks out for LOGIN_LOCKOUT_SECONDS.
+ */
+export async function recordGlobalLoginFailure(
+  scopeKey: string = GLOBAL_AUTH_LOCKOUT_SCOPE
+): Promise<{ failedCount: number; locked: boolean; retryAfterSec: number }> {
+  const rows = await sql<{ failed_count: string; locked_until: string | null }>(
+    `INSERT INTO tc_auth_lockout (scope_key, failed_count, window_started_at, locked_until, updated_at)
+     VALUES (
+       $1,
+       1,
+       NOW(),
+       CASE WHEN 1 >= $2::bigint THEN NOW() + ($4::int * INTERVAL '1 second') ELSE NULL END,
+       NOW()
+     )
+     ON CONFLICT (scope_key) DO UPDATE SET
+       failed_count = CASE
+         WHEN tc_auth_lockout.window_started_at < NOW() - ($3::int * INTERVAL '1 second')
+              AND (tc_auth_lockout.locked_until IS NULL OR tc_auth_lockout.locked_until < NOW())
+           THEN 1
+         ELSE tc_auth_lockout.failed_count + 1
+       END,
+       window_started_at = CASE
+         WHEN tc_auth_lockout.window_started_at < NOW() - ($3::int * INTERVAL '1 second')
+              AND (tc_auth_lockout.locked_until IS NULL OR tc_auth_lockout.locked_until < NOW())
+           THEN NOW()
+         ELSE tc_auth_lockout.window_started_at
+       END,
+       locked_until = CASE
+         WHEN (
+           CASE
+             WHEN tc_auth_lockout.window_started_at < NOW() - ($3::int * INTERVAL '1 second')
+                  AND (tc_auth_lockout.locked_until IS NULL OR tc_auth_lockout.locked_until < NOW())
+               THEN 1
+             ELSE tc_auth_lockout.failed_count + 1
+           END
+         ) >= $2::bigint
+           THEN NOW() + ($4::int * INTERVAL '1 second')
+         ELSE NULL
+       END,
+       updated_at = NOW()
+     RETURNING failed_count::text, locked_until::text`,
+    [scopeKey, String(MAX_GLOBAL_LOGIN_FAILURES), LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS]
+  );
 
-  // Bounded cleanup to avoid unbounded memory growth
-  if (map.size > 5000) {
-    for (const [k, list] of map.entries()) {
-      if (list.every((ts) => ts <= cutoff)) map.delete(k);
+  const failedCount = Number(rows[0]?.failed_count ?? "1");
+  const lockedUntil = rows[0]?.locked_until;
+  if (lockedUntil) {
+    const lockedMs = new Date(lockedUntil).getTime();
+    const nowMs = Date.now();
+    if (Number.isFinite(lockedMs) && lockedMs > nowMs) {
+      return {
+        failedCount,
+        locked: true,
+        retryAfterSec: Math.max(1, Math.ceil((lockedMs - nowMs) / 1000)),
+      };
     }
   }
+
+  return { failedCount, locked: false, retryAfterSec: 0 };
 }
 
-export function clearLoginFailures(ip: string): void {
-  getIpFailuresMap().delete(ip);
+export async function clearGlobalLoginFailures(
+  scopeKey: string = GLOBAL_AUTH_LOCKOUT_SCOPE
+): Promise<void> {
+  await sql("DELETE FROM tc_auth_lockout WHERE scope_key = $1", [scopeKey]);
 }
 
-export async function applyFailureDelay(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, LOGIN_FAILURE_DELAY_MS));
+export async function applyFailureDelay(failedCount = 1): Promise<void> {
+  const step = Math.max(1, Math.min(5, Math.floor(failedCount)));
+  await new Promise((resolve) => setTimeout(resolve, BASE_LOGIN_FAILURE_DELAY_MS * step));
 }
 
 export function verifyCronBearer(request: Request): boolean {

@@ -1,6 +1,12 @@
 import { jsonNoStore, verifyRequestSession } from "@/lib/auth";
 import { sql } from "@/lib/db";
-import { formatIsoBrt, getBrtPresetRange } from "@/lib/date-brt";
+import {
+  applyRowLimit,
+  formatIsoBrt,
+  getBrtPresetRange,
+  MAX_IDLE_SPEED_MESSAGES,
+  validateQueryDateRange,
+} from "@/lib/date-brt";
 import {
   computeIdleSpeedKpis,
   computeVehicleIdleAndSpeed,
@@ -33,26 +39,23 @@ export async function GET(request: Request) {
   }
 
   try {
-    const mode = await ensureDataReady();
-    if (mode === "live") {
-      await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
-    }
     const { searchParams } = new URL(request.url);
     const defaultRange = getBrtPresetRange("today");
 
     const startRaw = searchParams.get("start") || defaultRange.startIso;
     const endRaw = searchParams.get("end") || defaultRange.endIso;
-    const startDate = new Date(startRaw);
-    const endDate = new Date(endRaw);
+    const range = validateQueryDateRange(startRaw, endRaw);
+    if (!range.ok) {
+      return jsonNoStore({ error: range.error }, { status: 400 });
+    }
+    const { startDate, endDate } = range;
 
-    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || endDate < startDate) {
-      return jsonNoStore(
-        { error: "Janela de datas inválida. Informe início e fim válidos em BRT." },
-        { status: 400 }
-      );
+    const mode = await ensureDataReady();
+    if (mode === "live") {
+      await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
     }
 
-    const [vehicles, messages] = await Promise.all([
+    const [vehicles, rawMessages] = await Promise.all([
       sql<{ vei_id: string; placa: string; mot_atual: string | null }>(
         `SELECT vei_id::text, placa, mot_atual
          FROM tc_vehicles
@@ -76,10 +79,13 @@ export async function GET(request: Request) {
          WHERE v.status_espelhamento = 'ativo'
            AND m.dt >= $1::timestamptz
            AND m.dt <= $2::timestamptz
-         ORDER BY m.vei_id ASC, m.dt ASC`,
-        [startDate.toISOString(), endDate.toISOString()]
+         ORDER BY m.vei_id ASC, m.dt ASC
+         LIMIT $3`,
+        [startDate.toISOString(), endDate.toISOString(), MAX_IDLE_SPEED_MESSAGES + 1]
       ),
     ]);
+
+    const { items: messages, truncated } = applyRowLimit(rawMessages, MAX_IDLE_SPEED_MESSAGES);
 
     const grouped = new Map<number, { placa: string; motAtual: string | null; msgs: TelemetryMessageInput[] }>();
     for (const v of vehicles) {
@@ -132,6 +138,8 @@ export async function GET(request: Request) {
       endIso: formatIsoBrt(endDate),
       maxGapMinutes: DEFAULT_MAX_GAP_MINUTES,
       generatedAtIso: formatIsoBrt(new Date()),
+      truncated,
+      messageLimit: MAX_IDLE_SPEED_MESSAGES,
       kpis,
       rows,
     };

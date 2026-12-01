@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -32,6 +32,8 @@ import type {
 
 interface FleetLiveTabProps {
   auxMap: Map<string, FleetMetadataRow>;
+  refreshTick?: number;
+  onAutoRefreshChange?: (refreshing: boolean) => void;
   onModeDetected: (mode: DataMode) => void;
   onUpdated: (iso: string) => void;
   onPlatesDiscovered: (plates: string[]) => void;
@@ -69,6 +71,8 @@ const STATUS_BADGE: Record<VehicleLiveStatus, { label: string; cls: string }> = 
 
 export function FleetLiveTab({
   auxMap,
+  refreshTick = 0,
+  onAutoRefreshChange,
   onModeDetected,
   onUpdated,
   onPlatesDiscovered,
@@ -78,6 +82,8 @@ export function FleetLiveTab({
   const [loading, setLoading] = useState(true);
   const [syncingNow, setSyncingNow] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
+  const lastHandledTickRef = useRef(refreshTick);
 
   // Filters
   const [search, setSearch] = useState("");
@@ -91,34 +97,60 @@ export function FleetLiveTab({
   const [sortKey, setSortKey] = useState<SortKey>("status");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
 
-  const loadFleet = useCallback(async () => {
-    setError(null);
-    setLoading(true);
-    try {
-      const res = await fetch("/api/fleet", { cache: "no-store" });
-      if (res.status === 401) {
-        window.location.reload();
-        return;
+  const loadFleet = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (silent && inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (silent) {
+        onAutoRefreshChange?.(true);
+      } else {
+        setError(null);
+        setLoading(true);
       }
-      const json = (await res.json()) as FleetLiveResponse & { error?: string };
-      if (!res.ok) {
-        setError(json.error || "Não foi possível carregar a frota ao vivo.");
-        return;
+      try {
+        const res = await fetch("/api/fleet", { cache: "no-store" });
+        if (res.status === 401) {
+          window.location.reload();
+          return;
+        }
+        const json = (await res.json()) as FleetLiveResponse & { error?: string };
+        if (!res.ok) {
+          if (!silent) {
+            setError(json.error || "Não foi possível carregar a frota ao vivo.");
+          }
+          return;
+        }
+        setData(json);
+        onModeDetected(json.mode);
+        onUpdated(json.generatedAtIso);
+        onPlatesDiscovered(json.vehicles.map((v) => v.placa));
+      } catch {
+        if (!silent) {
+          setError("Erro de rede ao consultar a frota ao vivo.");
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (silent) {
+          onAutoRefreshChange?.(false);
+        } else {
+          setLoading(false);
+        }
       }
-      setData(json);
-      onModeDetected(json.mode);
-      onUpdated(json.generatedAtIso);
-      onPlatesDiscovered(json.vehicles.map((v) => v.placa));
-    } catch {
-      setError("Erro de rede ao consultar a frota ao vivo.");
-    } finally {
-      setLoading(false);
-    }
-  }, [onModeDetected, onUpdated, onPlatesDiscovered]);
+    },
+    [onAutoRefreshChange, onModeDetected, onUpdated, onPlatesDiscovered]
+  );
 
   useEffect(() => {
     void loadFleet();
   }, [loadFleet]);
+
+  useEffect(() => {
+    if (refreshTick !== lastHandledTickRef.current) {
+      lastHandledTickRef.current = refreshTick;
+      void loadFleet({ silent: true });
+    }
+  }, [refreshTick, loadFleet]);
 
   const handleForceSync = useCallback(async () => {
     setSyncingNow(true);
@@ -126,7 +158,7 @@ export function FleetLiveTab({
     try {
       const res = await fetch("/api/sync", {
         method: "POST",
-        headers: { "X-Requested-With": "XMLHttpRequest" },
+        headers: { "X-Phenix-Request": "1" },
         cache: "no-store",
       });
       if (res.status === 401) {
