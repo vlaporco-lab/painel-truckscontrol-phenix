@@ -1,0 +1,226 @@
+export type DataMode = "live" | "demo";
+
+export type VehicleLiveStatus =
+  | "em_movimento"
+  | "motor_ligado_parado"
+  | "desligado"
+  | "sem_sinal";
+
+export type JourneyFunction =
+  | "Início de Direção"
+  | "Início de Jornada"
+  | "Início de Descanso"
+  | "Início de Refeição"
+  | "Início de Interjornada"
+  | "Início de Descanso Semanal"
+  | "[Sem Função]";
+
+export interface FleetMetadataRow {
+  plate: string;
+  filial: string;
+  operacao: string;
+  modelo: string;
+}
+
+export interface FleetLiveVehicle {
+  veiId: number;
+  placa: string;
+  eqp: string | null;
+  tMac: boolean;
+  motAtual: string | null;
+  valEspelhamento: string | null;
+  valEspelhamentoDaysLeft: number | null;
+  vManut: number;
+  ativoVcTgrId: number | null;
+  grupoMacroNome: string | null;
+  fmsAtivo: boolean;
+  status: VehicleLiveStatus;
+  communicating2h: boolean;
+  lastUpdateIso: string | null;
+  vel: number | null;
+  evt4: number | null;
+  odm: number | null;
+  rpm: number | null;
+  bat: number | null;
+  lat: number | null;
+  lon: number | null;
+  mun: string | null;
+  uf: string | null;
+  rod: string | null;
+  rua: string | null;
+  ori: number | null;
+  lastMacroTimeIso: string | null;
+  lastMacroName: string | null;
+  lastMacroFunction: JourneyFunction | null;
+  lastMacroText: string | null;
+}
+
+export interface FleetLiveKpis {
+  totalActive: number;
+  communicating2h: number;
+  moving: number;
+  idleEngineOn: number;
+  ignitionOff: number;
+  noSignal: number;
+  pendingMirroring: number;
+  expiringMirroring30d: number;
+}
+
+export interface FleetLiveResponse {
+  mode: DataMode;
+  generatedAtIso: string;
+  lastSyncAtIso: string | null;
+  kpis: FleetLiveKpis;
+  macroGroups: Array<{ tgrId: number; nm: string; count: number }>;
+  vehicles: FleetLiveVehicle[];
+}
+
+export interface IdleSpeedVehicleRow {
+  veiId: number;
+  placa: string;
+  drivers: string[];
+  idleSeconds: number;
+  idleHours: number;
+  evt54Count: number;
+  movingSeconds: number;
+  movingHours: number;
+  avgMovingSpeedKmh: number;
+  maxSpeedKmh: number;
+  deltaOdmKm: number;
+  validPositionsCount: number;
+  totalMessagesCount: number;
+  cappedGapsCount: number;
+}
+
+export interface IdleSpeedKpis {
+  totalVehicles: number;
+  vehiclesWithIdle: number;
+  totalIdleHours: number;
+  avgIdleHoursPerVehicle: number;
+  totalEvt54: number;
+  maxSpeedKmh: number;
+  totalDeltaOdmKm: number;
+  totalMovingHours: number;
+}
+
+export interface IdleSpeedResponse {
+  mode: DataMode;
+  startIso: string;
+  endIso: string;
+  maxGapMinutes: number;
+  generatedAtIso: string;
+  kpis: IdleSpeedKpis;
+  rows: IdleSpeedVehicleRow[];
+}
+
+export interface DecodedDMac {
+  titulo: string;
+  destino: string | null;
+  km: string | null;
+  local: string | null;
+  hora: string | null;
+  trajeto: string | null;
+  observacao: string | null;
+}
+
+export interface MacroFeedItem {
+  mId: string;
+  veiId: number;
+  placa: string;
+  dtIso: string;
+  kind: "macro" | "troca_motorista";
+  tfrId: number | null;
+  macroName: string;
+  funcaoJornada: JourneyFunction;
+  motId: number | null;
+  motNome: string | null;
+  mun: string | null;
+  uf: string | null;
+  rua: string | null;
+  odm: number | null;
+  dMacRaw: string | null;
+  dMac: DecodedDMac | null;
+}
+
+export interface VehicleJourneySummary {
+  veiId: number;
+  placa: string;
+  motAtual: string | null;
+  currentFunction: JourneyFunction | "Sem macro no período";
+  currentMacroName: string | null;
+  lastMacroAtIso: string | null;
+  minutesInCurrentState: number | null;
+  macrosCount: number;
+  driverChangesCount: number;
+  mun: string | null;
+  uf: string | null;
+}
+
+export interface MacrosJourneyResponse {
+  mode: DataMode;
+  startIso: string;
+  endIso: string;
+  generatedAtIso: string;
+  stateDistribution: Array<{
+    funcao: JourneyFunction | "Sem macro no período";
+    count: number;
+  }>;
+  feed: MacroFeedItem[];
+  byVehicle: VehicleJourneySummary[];
+}
+
+export interface EndpointSyncStatus {
+  endpoint: string;
+  ultimoMid: string;
+  lastSyncAtIso: string | null;
+  nextAllowedAtIso: string | null;
+  cooldownUntilIso: string | null;
+  lastStatus: string;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  lastDurationMs: number | null;
+  lastRecordCount: number;
+}
+
+export interface MirroringVehicleItem {
+  veiId: number;
+  placa: string;
+  status: "ativo" | "pendente";
+  valEspelhamento: string | null;
+  daysLeft: number | null;
+  propNome: string | null;
+}
+
+export interface MacroCatalogItem {
+  cod: number | null;
+  tfrId: number;
+  tgrId: number;
+  groupName: string;
+  nm: string;
+  funcaoJornada: JourneyFunction;
+}
+
+export interface AccessoryDistItem {
+  acvId: number;
+  descricao: string;
+  vehicleCount: number;
+}
+
+export interface HealthCatalogsResponse {
+  mode: DataMode;
+  serverTimeBrtIso: string;
+  webserviceUrl: string;
+  readOnlyEnforced: boolean;
+  fleetGateOpen: boolean;
+  activeVehiclesCount: number;
+  pendingVehiclesCount: number;
+  totalMirroredCount: number;
+  ultimoMid: string;
+  totalMessagesStored: number;
+  macroMessagesStored: number;
+  endpoints: EndpointSyncStatus[];
+  mirroringSample: MirroringVehicleItem[];
+  expiringMirroring: MirroringVehicleItem[];
+  phenixMacroMap: MacroCatalogItem[];
+  accessoriesDist: AccessoryDistItem[];
+}
