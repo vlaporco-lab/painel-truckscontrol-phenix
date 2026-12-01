@@ -53,7 +53,9 @@ function escapeXml(value: string): string {
 function decodeXmlBytes(bytes: Uint8Array): string {
   const asciiHead = Buffer.from(bytes.subarray(0, Math.min(200, bytes.length))).toString("latin1");
   const isLatin1 = /encoding=["']iso-8859-1["']/i.test(asciiHead);
-  return Buffer.from(bytes).toString(isLatin1 ? "latin1" : "utf8");
+  return Buffer.from(bytes)
+    .toString(isLatin1 ? "latin1" : "utf8")
+    .replace(/^\uFEFF/, "");
 }
 
 /**
@@ -188,8 +190,10 @@ async function postReadOnlyXml(
 
     const errNode = parsed.ErrorRequest as Record<string, unknown> | undefined;
     if (errNode) {
-      const code = String(errNode.codigo ?? "UNKNOWN").trim();
-      const erro = String(errNode.erro ?? "Erro retornado pelo WebService TrucksControl.").trim();
+      const code = String(errNode.codigo ?? errNode.Codigo ?? "UNKNOWN").trim();
+      const erro = String(
+        errNode.erro ?? errNode.Erro ?? "Erro retornado pelo WebService TrucksControl."
+      ).trim();
       throw new TrucksControlApiError(tag, code, erro);
     }
 
@@ -204,12 +208,28 @@ function getRecordsFromResponse(
   responseRoot: string,
   itemTagCandidates: string[]
 ): Record<string, unknown>[] {
-  const root = parsed[responseRoot] as Record<string, unknown> | undefined;
+  let root = parsed[responseRoot] as Record<string, unknown> | undefined;
+  if (!root || typeof root !== "object") {
+    const targetLower = responseRoot.toLowerCase();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k.toLowerCase() === targetLower && v && typeof v === "object") {
+        root = v as Record<string, unknown>;
+        break;
+      }
+    }
+  }
   if (!root || typeof root !== "object") return [];
 
   for (const tag of itemTagCandidates) {
     if (root[tag] !== undefined) {
       return asArray(root[tag] as Record<string, unknown> | Record<string, unknown>[]);
+    }
+  }
+
+  const candidateLowers = new Set(itemTagCandidates.map((t) => t.toLowerCase()));
+  for (const [k, v] of Object.entries(root)) {
+    if (candidateLowers.has(k.toLowerCase()) && v && typeof v === "object") {
+      return asArray(v as Record<string, unknown> | Record<string, unknown>[]);
     }
   }
 
@@ -305,10 +325,18 @@ export interface ParsedTcMessage {
   evtJson: Record<string, boolean | number | string>;
 }
 
+export function parseServerTimeFromParsed(parsed: Record<string, unknown>): string | null {
+  const root = parsed.ResponseDataHoraServidor as Record<string, unknown> | undefined;
+  if (!root || typeof root !== "object") return null;
+  const direct = strOrNull(root.dataHora);
+  if (direct) return direct;
+  const nested = root.DataHoraServidor as Record<string, unknown> | undefined;
+  return strOrNull(nested?.dataHora);
+}
+
 export async function fetchServerTime(): Promise<{ dataHora: string | null; durationMs: number }> {
   const { parsed, durationMs } = await postReadOnlyXml("RequestDataHoraServidor");
-  const root = parsed.ResponseDataHoraServidor as Record<string, unknown> | undefined;
-  const dataHora = strOrNull(root?.dataHora);
+  const dataHora = parseServerTimeFromParsed(parsed);
   return { dataHora, durationMs };
 }
 
@@ -470,10 +498,22 @@ export async function fetchEmbeddedMacroGroups(): Promise<{
   return { items, durationMs };
 }
 
+function normalizeTcTimestamp(value: unknown): string | null {
+  const s = strOrNull(value);
+  if (!s) return null;
+  // Already carries Z or ±HH:MM offset
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) return s;
+  // Bare ISO-like BRT timestamp without offset -> attach -03:00
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)) {
+    return `${s.replace(" ", "T")}-03:00`;
+  }
+  return s;
+}
+
 export function parseRawMessageRecord(r: Record<string, unknown>): ParsedTcMessage | null {
   const mId = parseTcInt(r.mId);
   const veiId = parseTcInt(r.veiID);
-  const dtIso = strOrNull(r.dt);
+  const dtIso = normalizeTcTimestamp(r.dt);
   if (!mId || !veiId || !dtIso) return null;
 
   const tpMsg = parseTcInt(r.tpMsg) ?? 2;
@@ -496,7 +536,7 @@ export function parseRawMessageRecord(r: Record<string, unknown>): ParsedTcMessa
     mId,
     veiId,
     dtIso,
-    dtIncIso: strOrNull(r.dtInc ?? r.dtinc),
+    dtIncIso: normalizeTcTimestamp(r.dtInc ?? r.dtinc),
     tpMsg,
     ori: parseTcInt(r.ori),
     lat: parseBrFloat(r.lat),

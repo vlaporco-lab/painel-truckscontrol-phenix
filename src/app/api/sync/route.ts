@@ -7,6 +7,7 @@ import {
 import { runGuardedSync } from "@/lib/sync-service";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   // Option 1: External 24/7 cron authenticated with TC_CRON_SECRET Bearer token
@@ -25,7 +26,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = await runGuardedSync();
+    const result = await runGuardedSync({ timeBudgetMs: 45_000 });
     return jsonNoStore({
       ok: true,
       authSource: isCron ? "cron" : "session",

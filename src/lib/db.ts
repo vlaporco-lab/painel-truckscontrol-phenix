@@ -64,42 +64,53 @@ export async function sql<T = Record<string, unknown>>(
 }
 
 /**
- * Executes a callback under a non-blocking advisory lock (Postgres) or in-process lock (PGlite).
- * Returns `{ acquired: false }` if another sync is already holding the lock.
+ * Executes a callback under a pooler-safe atomic lease lock stored in `tc_sync_state`.
+ * Unlike session-level `pg_try_advisory_lock`, a lease row with TTL is safe through
+ * transaction poolers (e.g. Neon `-pooler` / PgBouncer) and automatically recovers if a
+ * serverless invocation is terminated mid-flight.
  */
 export async function withTrySyncLock<T>(
   lockId: number,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  ttlSeconds = 90
 ): Promise<{ acquired: true; value: T } | { acquired: false }> {
-  if (isUsingPostgres()) {
-    const client = await getPool().connect();
-    try {
-      const lockRes = await client.query<{ locked: boolean }>(
-        "SELECT pg_try_advisory_lock($1) AS locked",
-        [lockId]
-      );
-      if (!lockRes.rows[0]?.locked) {
-        return { acquired: false };
-      }
-      try {
-        const value = await fn();
-        return { acquired: true, value };
-      } finally {
-        await client.query("SELECT pg_advisory_unlock($1)", [lockId]).catch(() => {});
-      }
-    } finally {
-      client.release();
-    }
-  }
-
   globalForDb.__tcLocalLocks ??= new Set<number>();
   if (globalForDb.__tcLocalLocks.has(lockId)) {
     return { acquired: false };
   }
+
+  const lockKey = `__sync_lock_${lockId}__`;
   globalForDb.__tcLocalLocks.add(lockId);
+
   try {
-    const value = await fn();
-    return { acquired: true, value };
+    const acquiredRows = await sql<{ endpoint: string }>(
+      `INSERT INTO tc_sync_state (endpoint, last_status, cooldown_until, updated_at)
+       VALUES ($1, 'locked', NOW() + ($2::int * INTERVAL '1 second'), NOW())
+       ON CONFLICT (endpoint) DO UPDATE
+         SET last_status = 'locked',
+             cooldown_until = NOW() + ($2::int * INTERVAL '1 second'),
+             updated_at = NOW()
+         WHERE tc_sync_state.cooldown_until IS NULL
+            OR tc_sync_state.cooldown_until < NOW()
+       RETURNING endpoint`,
+      [lockKey, Math.max(15, Math.floor(ttlSeconds))]
+    );
+
+    if (acquiredRows.length === 0) {
+      return { acquired: false };
+    }
+
+    try {
+      const value = await fn();
+      return { acquired: true, value };
+    } finally {
+      await sql(
+        `UPDATE tc_sync_state
+         SET last_status = 'idle', cooldown_until = NULL, updated_at = NOW()
+         WHERE endpoint = $1`,
+        [lockKey]
+      ).catch(() => {});
+    }
   } finally {
     globalForDb.__tcLocalLocks.delete(lockId);
   }

@@ -7,10 +7,23 @@ import {
   extractXmlFromBuffer,
   parseBrFloat,
   parseRawMessageRecord,
+  parseServerTimeFromParsed,
   parseTcBool,
+  TrucksControlApiError,
 } from "../src/lib/truckscontrol.ts";
 import { decodeDMac, PHENIX_17_MACROS, resolveJourneyFunction } from "../src/lib/phenix-macros.ts";
 import { maskDriverName, normalizeSinglePlate, parsePastedPlates } from "../src/lib/plate-utils.ts";
+import { sql, withTrySyncLock } from "../src/lib/db.ts";
+import {
+  getCriticalSyncWarning,
+  recordEndpointError,
+  updateEmbeddedMacroGroupsBatch,
+  updateVehicleAccessoriesBatch,
+  upsertActiveVehiclesBatch,
+  upsertMacroItemsBatch,
+  upsertMessagesBatch,
+  upsertPendingVehiclesBatch,
+} from "../src/lib/sync-service.ts";
 
 test("computeVehicleIdleAndSpeed: exclui tpMsg=3 (vel=-1, evt4=-1) e aplica teto de gap de 15 min", () => {
   const base = Date.parse("2026-12-01T11:00:00-03:00");
@@ -121,4 +134,156 @@ test("Placas compostas (1ª placa), 17 macros Phenix, decodeDMac e máscara LGPD
 
   assert.equal(maskDriverName("CARLOS EDUARDO SILVA"), "C*** E*** S***");
   assert.equal(maskDriverName("A*** V*** P***"), "A*** V*** P***");
+});
+
+test("parseServerTimeFromParsed e normalização de timezone sem offset em parseRawMessageRecord", () => {
+  assert.equal(
+    parseServerTimeFromParsed({
+      ResponseDataHoraServidor: { DataHoraServidor: { dataHora: "2026-12-01T11:30:00-03:00" } },
+    }),
+    "2026-12-01T11:30:00-03:00"
+  );
+  assert.equal(
+    parseServerTimeFromParsed({
+      ResponseDataHoraServidor: { dataHora: "2026-12-01T11:30:00-03:00" },
+    }),
+    "2026-12-01T11:30:00-03:00"
+  );
+
+  const bareMsg = parseRawMessageRecord({
+    mId: "190660900001",
+    veiID: "85045",
+    dt: "2026-12-01 08:38:49",
+    dtInc: "2026-12-01T08:39:00",
+    vel: "65",
+    evt4: "1",
+    tpMsg: "2",
+  });
+  assert.ok(bareMsg);
+  assert.equal(bareMsg.dtIso, "2026-12-01T08:38:49-03:00");
+  assert.equal(bareMsg.dtIncIso, "2026-12-01T08:39:00-03:00");
+});
+
+test("Upserts em lote (veículos, mensagens, acessórios, macros) e lease lock no banco", async () => {
+  const lock1 = await withTrySyncLock(998877, async () => {
+    const nested = await withTrySyncLock(998877, async () => "blocked");
+    assert.equal(nested.acquired, false);
+    return "ok";
+  });
+  assert.equal(lock1.acquired, true);
+  if (lock1.acquired) assert.equal(lock1.value, "ok");
+
+  // Re-acquiring after release must succeed
+  const lock2 = await withTrySyncLock(998877, async () => "ok2");
+  assert.equal(lock2.acquired, true);
+
+  // Batch upsert active vehicles (with duplicate veiId in same batch)
+  const insertedVehicles = await upsertActiveVehiclesBatch([
+    {
+      veiId: 900001,
+      placa: "PHX9A01",
+      chassi: null,
+      eqp: "Autotrac",
+      vs: "1.0",
+      tMac: true,
+      tCmd: false,
+      motAtual: "M*** T***",
+      valEspelhamento: "31/12/2027",
+      vManut: 0,
+    },
+    {
+      veiId: 900001,
+      placa: "PHX9A01",
+      chassi: "9BW000",
+      eqp: "Autotrac",
+      vs: "1.1",
+      tMac: true,
+      tCmd: true,
+      motAtual: "M*** T***",
+      valEspelhamento: "31/12/2027",
+      vManut: 0,
+    },
+    {
+      veiId: 900002,
+      placa: "PHX9B02",
+      chassi: null,
+      eqp: "Omnilink",
+      vs: null,
+      tMac: false,
+      tCmd: false,
+      motAtual: null,
+      valEspelhamento: null,
+      vManut: 0,
+    },
+  ]);
+  assert.equal(insertedVehicles, 2);
+
+  await upsertPendingVehiclesBatch([
+    { veiId: 900003, placa: "PHX9P03", valEspelhamento: "15/06/2027", propNome: "PHENIX" },
+  ]);
+  await updateVehicleAccessoriesBatch([
+    { veiId: 900001, acvId: 33 },
+    { veiId: 900001, acvId: 12 },
+    { veiId: 900002, acvId: 12 },
+  ]);
+  await updateEmbeddedMacroGroupsBatch([
+    { veiId: 900001, ativoVcTgrId: 30016, ativoCvTgrId: null },
+  ]);
+  await upsertMacroItemsBatch([
+    {
+      tfrId: 1533260,
+      tgrId: 30016,
+      cod: 1,
+      nm: "INICIO DE VIAGEM",
+      funcaoJornada: "Início de Direção",
+      tp: "1",
+      dir: "1",
+      exc: false,
+    },
+  ]);
+
+  // Batch upsert 450 messages (crossing 200-row chunk boundary) including duplicate mId
+  const batchMsgs = Array.from({ length: 450 }, (_, idx) => ({
+    mId: 990000000 + (idx === 10 ? 9 : idx),
+    veiId: idx % 2 === 0 ? 900001 : 900002,
+    dtIso: new Date(Date.parse("2026-12-01T10:00:00-03:00") + idx * 1000).toISOString(),
+    dtIncIso: null,
+    tpMsg: 2,
+    ori: 1,
+    lat: -23.5,
+    lon: -46.6,
+    mun: "SAO PAULO",
+    uf: "SP",
+    rod: null,
+    rua: "AV TESTE",
+    vel: 60,
+    evt4: 1,
+    odm: 10000 + idx,
+    rpm: 1400,
+    bat: 24.2,
+    motId: null,
+    motNome: null,
+    tfrId: null,
+    dMac: null,
+    evt54: false,
+    evt59: false,
+    mLog: false,
+    evtJson: {},
+  }));
+  const insertedMsgs = await upsertMessagesBatch(batchMsgs);
+  assert.equal(insertedMsgs, 449);
+
+  const checkVeh = await sql<{ fms_ativo: boolean; ativo_vc_tgr_id: string | null }>(
+    "SELECT fms_ativo, ativo_vc_tgr_id::text FROM tc_vehicles WHERE vei_id = 900001"
+  );
+  assert.equal(checkVeh[0]?.fms_ativo, true);
+  assert.equal(checkVeh[0]?.ativo_vc_tgr_id, "30016");
+
+  // Error backoff & critical warning check
+  await recordEndpointError(
+    "RequestVeiculo",
+    new TrucksControlApiError("RequestVeiculo", "7", "Limite excedido")
+  );
+  const warning = await getCriticalSyncWarning();
+  assert.ok(warning && warning.includes("código 7"));
 });

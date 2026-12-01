@@ -6,7 +6,7 @@ import {
   decodeDMac,
   resolveJourneyFunction,
 } from "@/lib/phenix-macros";
-import { ensureDataReady } from "@/lib/sync-service";
+import { ensureDataReady, syncIfNeeded } from "@/lib/sync-service";
 import type {
   JourneyFunction,
   MacroFeedItem,
@@ -15,6 +15,7 @@ import type {
 } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface MacroDbRow {
   m_id: string;
@@ -42,6 +43,9 @@ export async function GET(request: Request) {
 
   try {
     const mode = await ensureDataReady();
+    if (mode === "live") {
+      await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
+    }
     const { searchParams } = new URL(request.url);
     const defaultRange = getBrtPresetRange("today");
 

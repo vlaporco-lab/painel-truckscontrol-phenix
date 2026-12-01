@@ -76,6 +76,7 @@ export function FleetLiveTab({
 }: FleetLiveTabProps) {
   const [data, setData] = useState<FleetLiveResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [syncingNow, setSyncingNow] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Filters
@@ -117,6 +118,27 @@ export function FleetLiveTab({
 
   useEffect(() => {
     void loadFleet();
+  }, [loadFleet]);
+
+  const handleForceSync = useCallback(async () => {
+    setSyncingNow(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "X-Requested-With": "XMLHttpRequest" },
+        cache: "no-store",
+      });
+      if (res.status === 401) {
+        window.location.reload();
+        return;
+      }
+      await loadFleet();
+    } catch {
+      setError("Erro de rede ao solicitar sincronização com a TrucksControl.");
+    } finally {
+      setSyncingNow(false);
+    }
   }, [loadFleet]);
 
   const parsedPlateSet = useMemo(() => {
@@ -429,6 +451,24 @@ export function FleetLiveTab({
           </div>
         )}
       </section>
+
+      {data?.syncWarning && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>{data.syncWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleForceSync()}
+            disabled={syncingNow || loading}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3 w-3 ${syncingNow ? "animate-spin" : ""}`} />
+            {syncingNow ? "Sincronizando..." : "Tentar sincronizar"}
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">

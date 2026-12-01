@@ -7,10 +7,11 @@ import {
   DEFAULT_MAX_GAP_MINUTES,
   type TelemetryMessageInput,
 } from "@/lib/idle-engine";
-import { ensureDataReady } from "@/lib/sync-service";
+import { ensureDataReady, syncIfNeeded } from "@/lib/sync-service";
 import type { IdleSpeedResponse, IdleSpeedVehicleRow } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface MsgDbRow {
   vei_id: string;
@@ -33,6 +34,9 @@ export async function GET(request: Request) {
 
   try {
     const mode = await ensureDataReady();
+    if (mode === "live") {
+      await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
+    }
     const { searchParams } = new URL(request.url);
     const defaultRange = getBrtPresetRange("today");
 

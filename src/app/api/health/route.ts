@@ -2,7 +2,7 @@ import { jsonNoStore, verifyRequestSession } from "@/lib/auth";
 import { sql } from "@/lib/db";
 import { daysUntilBrDate, formatIsoBrt } from "@/lib/date-brt";
 import { PHENIX_17_MACROS, PHENIX_MAIN_GROUP_ID, PHENIX_MAIN_GROUP_NAME } from "@/lib/phenix-macros";
-import { ensureDataReady } from "@/lib/sync-service";
+import { ensureDataReady, syncIfNeeded } from "@/lib/sync-service";
 import { TRUCKSCONTROL_ENDPOINT } from "@/lib/truckscontrol";
 import type {
   AccessoryDistItem,
@@ -14,6 +14,7 @@ import type {
 } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(request: Request) {
   const session = await verifyRequestSession(request);
@@ -23,6 +24,9 @@ export async function GET(request: Request) {
 
   try {
     const mode = await ensureDataReady();
+    if (mode === "live") {
+      await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
+    }
     const now = new Date();
 
     const [
@@ -56,6 +60,7 @@ export async function GET(request: Request) {
           last_duration_ms,
           last_record_count
         FROM tc_sync_state
+        WHERE endpoint NOT LIKE '__%'
         ORDER BY endpoint ASC
       `),
       sql<{

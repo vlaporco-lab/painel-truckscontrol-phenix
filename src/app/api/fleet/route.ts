@@ -2,7 +2,11 @@ import { jsonNoStore, verifyRequestSession } from "@/lib/auth";
 import { sql } from "@/lib/db";
 import { daysUntilBrDate, formatIsoBrt } from "@/lib/date-brt";
 import { resolveJourneyFunction } from "@/lib/phenix-macros";
-import { ensureDataReady, runGuardedSync } from "@/lib/sync-service";
+import {
+  ensureDataReady,
+  getCriticalSyncWarning,
+  syncIfNeeded,
+} from "@/lib/sync-service";
 import type {
   FleetLiveKpis,
   FleetLiveResponse,
@@ -11,6 +15,7 @@ import type {
 } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 interface FleetRowDb {
   vei_id: string;
@@ -52,12 +57,12 @@ export async function GET(request: Request) {
 
   try {
     const mode = await ensureDataReady();
-    // Non-blocking guarded sync trigger in live mode (respects 45s/10m rate limits)
+    // Await guarded sync synchronously in live mode so serverless runtimes complete DB commits
     if (mode === "live") {
-      void runGuardedSync().catch(() => {});
+      await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
     }
 
-    const [rows, pendingRes, syncRes] = await Promise.all([
+    const [rows, pendingRes, syncRes, syncWarning] = await Promise.all([
       sql<FleetRowDb>(`
         WITH latest_tel AS (
           SELECT DISTINCT ON (vei_id)
@@ -116,8 +121,9 @@ export async function GET(request: Request) {
         "SELECT COUNT(*)::text AS cnt FROM tc_vehicles WHERE status_espelhamento = 'pendente'"
       ),
       sql<{ last_sync_at: string | null }>(
-        "SELECT MAX(last_sync_at)::text AS last_sync_at FROM tc_sync_state"
+        "SELECT MAX(last_sync_at)::text AS last_sync_at FROM tc_sync_state WHERE endpoint NOT LIKE '__%'"
       ),
+      mode === "live" ? getCriticalSyncWarning() : Promise.resolve(null),
     ]);
 
     const now = new Date();
@@ -225,6 +231,7 @@ export async function GET(request: Request) {
       lastSyncAtIso: syncRes[0]?.last_sync_at
         ? formatIsoBrt(new Date(syncRes[0].last_sync_at))
         : null,
+      syncWarning,
       kpis,
       macroGroups: Array.from(groupCounts.values()).sort((a, b) => b.count - a.count),
       vehicles,

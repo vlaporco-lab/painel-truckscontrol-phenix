@@ -12,6 +12,14 @@ import {
   fetchVehicleAccessories,
   isLiveTrucksControlConfigured,
   TrucksControlApiError,
+  type ParsedAccessoryCatalog,
+  type ParsedAccessoryLink,
+  type ParsedEmbeddedMacroGroup,
+  type ParsedMacroGroup,
+  type ParsedMacroItem,
+  type ParsedPendingVehicle,
+  type ParsedTcMessage,
+  type ParsedTcVehicle,
 } from "./truckscontrol";
 import { formatIsoBrt } from "./date-brt";
 import type { DataMode } from "./types";
@@ -32,7 +40,9 @@ const INTERVAL_MS = {
 } as const;
 
 const CODE_7_COOLDOWN_MS = 7 * 60 * 1000; // 7 min cooldown on ErrorRequest codigo=7
+const GENERIC_ERROR_BACKOFF_MS = 60 * 1000; // 60s backoff on other errors to prevent retry storms
 const RETENTION_DAYS = 30;
+const DEFAULT_BATCH_SIZE = 200;
 
 interface SyncStateRow {
   endpoint: string;
@@ -40,6 +50,14 @@ interface SyncStateRow {
   last_sync_at: string | null;
   next_allowed_at: string | null;
   cooldown_until: string | null;
+  last_status?: string | null;
+  last_error_code?: string | null;
+  last_error_message?: string | null;
+}
+
+export interface SyncRunOptions {
+  /** Soft wall-clock budget in milliseconds; secondary catalogs yield if exceeded after critical syncs. */
+  timeBudgetMs?: number;
 }
 
 export interface SyncRunResult {
@@ -53,9 +71,298 @@ export interface SyncRunResult {
   messagesInserted: number;
 }
 
+function dedupeByKey<T, K>(items: T[], getKey: (item: T) => K): T[] {
+  const map = new Map<K, T>();
+  for (const item of items) {
+    map.set(getKey(item), item);
+  }
+  return Array.from(map.values());
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+export async function upsertActiveVehiclesBatch(items: ParsedTcVehicle[]): Promise<number> {
+  const unique = dedupeByKey(items, (v) => v.veiId);
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const v of chunk) {
+      const base = params.length;
+      valuesSql.push(
+        `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},'ativo',NOW())`
+      );
+      params.push(
+        v.veiId,
+        v.placa,
+        v.chassi,
+        v.eqp,
+        v.vs,
+        v.tMac,
+        v.tCmd,
+        v.motAtual,
+        v.valEspelhamento,
+        v.vManut
+      );
+    }
+    await sql(
+      `INSERT INTO tc_vehicles (
+         vei_id, placa, chassi, eqp, vs, t_mac, t_cmd, mot_atual,
+         val_espelhamento, v_manut, status_espelhamento, updated_at
+       )
+       VALUES ${valuesSql.join(",")}
+       ON CONFLICT (vei_id) DO UPDATE SET
+         placa = EXCLUDED.placa,
+         chassi = EXCLUDED.chassi,
+         eqp = EXCLUDED.eqp,
+         vs = EXCLUDED.vs,
+         t_mac = EXCLUDED.t_mac,
+         t_cmd = EXCLUDED.t_cmd,
+         mot_atual = COALESCE(EXCLUDED.mot_atual, tc_vehicles.mot_atual),
+         val_espelhamento = EXCLUDED.val_espelhamento,
+         v_manut = EXCLUDED.v_manut,
+         status_espelhamento = 'ativo',
+         updated_at = NOW()`,
+      params
+    );
+  }
+  return unique.length;
+}
+
+export async function upsertPendingVehiclesBatch(items: ParsedPendingVehicle[]): Promise<number> {
+  const unique = dedupeByKey(items, (p) => p.veiId);
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const p of chunk) {
+      const base = params.length;
+      valuesSql.push(`($${base + 1},$${base + 2},$${base + 3},$${base + 4},'pendente',NOW())`);
+      params.push(p.veiId, p.placa, p.valEspelhamento, p.propNome);
+    }
+    await sql(
+      `INSERT INTO tc_vehicles (
+         vei_id, placa, val_espelhamento, prop_nome, status_espelhamento, updated_at
+       )
+       VALUES ${valuesSql.join(",")}
+       ON CONFLICT (vei_id) DO UPDATE SET
+         placa = EXCLUDED.placa,
+         val_espelhamento = COALESCE(EXCLUDED.val_espelhamento, tc_vehicles.val_espelhamento),
+         prop_nome = COALESCE(EXCLUDED.prop_nome, tc_vehicles.prop_nome),
+         status_espelhamento = CASE
+           WHEN tc_vehicles.status_espelhamento = 'ativo' THEN 'ativo'
+           ELSE 'pendente'
+         END,
+         updated_at = NOW()`,
+      params
+    );
+  }
+
+  const pendingIds = unique.map((p) => p.veiId);
+  if (pendingIds.length === 0) {
+    await sql("DELETE FROM tc_vehicles WHERE status_espelhamento = 'pendente'");
+  } else {
+    await sql(
+      "DELETE FROM tc_vehicles WHERE status_espelhamento = 'pendente' AND NOT (vei_id = ANY($1::bigint[]))",
+      [pendingIds]
+    );
+  }
+  return unique.length;
+}
+
+export async function upsertAccessoryCatalogBatch(items: ParsedAccessoryCatalog[]): Promise<number> {
+  const unique = dedupeByKey(items, (a) => a.acvId);
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const a of chunk) {
+      const base = params.length;
+      valuesSql.push(`($${base + 1},$${base + 2},NOW())`);
+      params.push(a.acvId, a.descricao);
+    }
+    await sql(
+      `INSERT INTO tc_accessories_catalog (acv_id, descricao, updated_at)
+       VALUES ${valuesSql.join(",")}
+       ON CONFLICT (acv_id) DO UPDATE SET
+         descricao = EXCLUDED.descricao,
+         updated_at = NOW()`,
+      params
+    );
+  }
+  return unique.length;
+}
+
+export async function updateVehicleAccessoriesBatch(items: ParsedAccessoryLink[]): Promise<number> {
+  const byVehicle = new Map<number, number[]>();
+  for (const link of items) {
+    const list = byVehicle.get(link.veiId) ?? [];
+    if (!list.includes(link.acvId)) list.push(link.acvId);
+    byVehicle.set(link.veiId, list);
+  }
+  const entries = Array.from(byVehicle.entries());
+  for (const chunk of chunkArray(entries, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const [veiId, acvIds] of chunk) {
+      const base = params.length;
+      valuesSql.push(`($${base + 1}::bigint,$${base + 2}::jsonb,$${base + 3}::boolean)`);
+      params.push(veiId, JSON.stringify(acvIds), acvIds.includes(33));
+    }
+    await sql(
+      `UPDATE tc_vehicles AS v
+       SET acessorios_json = u.acessorios_json,
+           fms_ativo = u.fms_ativo,
+           updated_at = NOW()
+       FROM (VALUES ${valuesSql.join(",")}) AS u(vei_id, acessorios_json, fms_ativo)
+       WHERE v.vei_id = u.vei_id`,
+      params
+    );
+  }
+  return entries.length;
+}
+
+export async function upsertMacroGroupsBatch(items: ParsedMacroGroup[]): Promise<number> {
+  const unique = dedupeByKey(items, (g) => g.tgrId);
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const g of chunk) {
+      const base = params.length;
+      valuesSql.push(`($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},NOW())`);
+      params.push(g.tgrId, g.nm, g.dGrupo, g.tp, g.emb, g.tec);
+    }
+    await sql(
+      `INSERT INTO tc_macro_groups (tgr_id, nm, d_grupo, tp, emb, tec, updated_at)
+       VALUES ${valuesSql.join(",")}
+       ON CONFLICT (tgr_id) DO UPDATE SET
+         nm = EXCLUDED.nm,
+         d_grupo = EXCLUDED.d_grupo,
+         tp = EXCLUDED.tp,
+         emb = EXCLUDED.emb,
+         tec = EXCLUDED.tec,
+         updated_at = NOW()`,
+      params
+    );
+  }
+  return unique.length;
+}
+
+export async function upsertMacroItemsBatch(items: ParsedMacroItem[]): Promise<number> {
+  const unique = dedupeByKey(items, (it) => it.tfrId);
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const it of chunk) {
+      const base = params.length;
+      valuesSql.push(
+        `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},NOW())`
+      );
+      params.push(it.tfrId, it.tgrId, it.cod, it.nm, it.funcaoJornada, it.tp, it.dir, it.exc);
+    }
+    await sql(
+      `INSERT INTO tc_macro_items (tfr_id, tgr_id, cod, nm, funcao_jornada, tp, dir, exc, updated_at)
+       VALUES ${valuesSql.join(",")}
+       ON CONFLICT (tfr_id) DO UPDATE SET
+         tgr_id = EXCLUDED.tgr_id,
+         cod = EXCLUDED.cod,
+         nm = EXCLUDED.nm,
+         funcao_jornada = EXCLUDED.funcao_jornada,
+         tp = EXCLUDED.tp,
+         dir = EXCLUDED.dir,
+         exc = EXCLUDED.exc,
+         updated_at = NOW()`,
+      params
+    );
+  }
+  return unique.length;
+}
+
+export async function updateEmbeddedMacroGroupsBatch(
+  items: ParsedEmbeddedMacroGroup[]
+): Promise<number> {
+  const unique = dedupeByKey(items, (emb) => emb.veiId);
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const emb of chunk) {
+      const base = params.length;
+      valuesSql.push(`($${base + 1}::bigint,$${base + 2}::bigint,$${base + 3}::bigint)`);
+      params.push(emb.veiId, emb.ativoVcTgrId, emb.ativoCvTgrId);
+    }
+    await sql(
+      `UPDATE tc_vehicles AS v
+       SET ativo_vc_tgr_id = u.ativo_vc_tgr_id,
+           ativo_cv_tgr_id = u.ativo_cv_tgr_id,
+           updated_at = NOW()
+       FROM (VALUES ${valuesSql.join(",")}) AS u(vei_id, ativo_vc_tgr_id, ativo_cv_tgr_id)
+       WHERE v.vei_id = u.vei_id`,
+      params
+    );
+  }
+  return unique.length;
+}
+
+export async function upsertMessagesBatch(items: ParsedTcMessage[]): Promise<number> {
+  const unique = dedupeByKey(items, (m) => m.mId);
+  // 25 columns per row -> 200 rows = 5,000 bind parameters per query (Postgres limit: 65,535)
+  for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
+    const valuesSql: string[] = [];
+    const params: unknown[] = [];
+    for (const m of chunk) {
+      const base = params.length;
+      valuesSql.push(
+        `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},$${base + 15},$${base + 16},$${base + 17},$${base + 18},$${base + 19},$${base + 20},$${base + 21},$${base + 22},$${base + 23},$${base + 24},$${base + 25}::jsonb)`
+      );
+      params.push(
+        m.mId,
+        m.veiId,
+        m.dtIso,
+        m.dtIncIso,
+        m.tpMsg,
+        m.ori,
+        m.lat,
+        m.lon,
+        m.mun,
+        m.uf,
+        m.rod,
+        m.rua,
+        m.vel,
+        m.evt4,
+        m.odm,
+        m.rpm,
+        m.bat,
+        m.motId,
+        m.motNome,
+        m.tfrId,
+        m.dMac,
+        m.evt54,
+        m.evt59,
+        m.mLog,
+        JSON.stringify(m.evtJson)
+      );
+    }
+    await sql(
+      `INSERT INTO tc_messages (
+         m_id, vei_id, dt, dt_inc, tp_msg, ori, lat, lon, mun, uf, rod, rua,
+         vel, evt4, odm, rpm, bat, mot_id, mot_nome, tfr_id, d_mac,
+         evt54, evt59, m_log, evt_json
+       )
+       VALUES ${valuesSql.join(",")}
+       ON CONFLICT (m_id) DO NOTHING`,
+      params
+    );
+  }
+  return unique.length;
+}
+
 async function getEndpointState(endpoint: string): Promise<SyncStateRow | null> {
   const rows = await sql<SyncStateRow>(
-    `SELECT endpoint, ultimo_mid::text, last_sync_at::text, next_allowed_at::text, cooldown_until::text
+    `SELECT endpoint, ultimo_mid::text, last_sync_at::text, next_allowed_at::text, cooldown_until::text,
+            last_status, last_error_code, last_error_message
      FROM tc_sync_state WHERE endpoint = $1 LIMIT 1`,
     [endpoint]
   );
@@ -122,27 +429,35 @@ async function recordEndpointSuccess(
   );
 }
 
-async function recordEndpointError(endpoint: string, err: unknown): Promise<{ code: string; message: string }> {
+export async function recordEndpointError(
+  endpoint: string,
+  err: unknown
+): Promise<{ code: string; message: string }> {
   const code = err instanceof TrucksControlApiError ? err.code : "ERR";
   const message =
     err instanceof Error ? err.message.slice(0, 220) : "Falha desconhecida ao consultar WebService.";
   const now = new Date();
-  const cooldownUntil = code === "7" ? new Date(now.getTime() + CODE_7_COOLDOWN_MS).toISOString() : null;
-  const status = code === "7" ? "cooldown_7" : code === "2" ? "warning_codigo_2" : "error";
+  const isCode7 = code === "7";
+  const cooldownUntil = isCode7 ? new Date(now.getTime() + CODE_7_COOLDOWN_MS).toISOString() : null;
+  const nextAllowedAt = new Date(
+    now.getTime() + (isCode7 ? CODE_7_COOLDOWN_MS : GENERIC_ERROR_BACKOFF_MS)
+  ).toISOString();
+  const status = isCode7 ? "cooldown_7" : code === "2" ? "warning_codigo_2" : "error";
 
   await sql(
     `INSERT INTO tc_sync_state (
-       endpoint, last_sync_at, cooldown_until, last_status, last_error_code,
+       endpoint, last_sync_at, next_allowed_at, cooldown_until, last_status, last_error_code,
        last_error_message, updated_at
      )
-     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
      ON CONFLICT (endpoint) DO UPDATE SET
+       next_allowed_at = EXCLUDED.next_allowed_at,
        cooldown_until = COALESCE(EXCLUDED.cooldown_until, tc_sync_state.cooldown_until),
        last_status = EXCLUDED.last_status,
        last_error_code = EXCLUDED.last_error_code,
        last_error_message = EXCLUDED.last_error_message,
        updated_at = NOW()`,
-    [endpoint, now.toISOString(), cooldownUntil, status, code, message]
+    [endpoint, now.toISOString(), nextAllowedAt, cooldownUntil, status, code, message]
   );
 
   return { code, message };
@@ -157,13 +472,48 @@ export async function ensureDataReady(): Promise<DataMode> {
 }
 
 /**
- * Runs a guarded, rate-limited synchronization cycle protected by a Postgres advisory lock.
- * - Demo mode (no TC_LOGIN/TC_SENHA): ensures sanitized demo data is seeded.
- * - Live mode: respects per-endpoint minimum intervals, ErrorRequest codigo=7 (7m cooldown),
- *   codigo=2 (preserves previous snapshot), and Fleet Gate (never calls RequestMensagemCB if active=0).
+ * Returns a concise, sanitized diagnostic string when critical sync endpoints
+ * (`RequestVeiculo` or `RequestMensagemCB`) are in error or cooldown state.
  */
-export async function runGuardedSync(): Promise<SyncRunResult> {
+export async function getCriticalSyncWarning(): Promise<string | null> {
+  const rows = await sql<SyncStateRow>(
+    `SELECT endpoint, ultimo_mid::text, last_sync_at::text, next_allowed_at::text,
+            cooldown_until::text, last_status, last_error_code, last_error_message
+     FROM tc_sync_state
+     WHERE endpoint IN ('RequestVeiculo', 'RequestMensagemCB')`
+  );
+
+  const nowMs = Date.now();
+  for (const target of ["RequestVeiculo", "RequestMensagemCB"]) {
+    const row = rows.find((r) => r.endpoint === target);
+    if (!row) continue;
+    if (row.cooldown_until) {
+      const cdMs = new Date(row.cooldown_until).getTime();
+      if (Number.isFinite(cdMs) && cdMs > nowMs) {
+        const remMin = Math.max(1, Math.ceil((cdMs - nowMs) / 60_000));
+        return `${target} em cooldown temporário (código 7 TrucksControl — ~${remMin} min restantes).`;
+      }
+    }
+    if (row.last_status === "error" || row.last_status === "warning_codigo_2") {
+      const codeLabel = row.last_error_code ? `código ${row.last_error_code}` : "erro";
+      const detail = row.last_error_message ? `: ${row.last_error_message}` : "";
+      return `Falha na última sincronização de ${target} (${codeLabel})${detail}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Runs a guarded, rate-limited synchronization cycle protected by an atomic Postgres lease lock.
+ * - Demo mode (no TC_LOGIN/TC_SENHA): ensures sanitized demo data is seeded.
+ * - Live mode: prioritizes RequestVeiculo -> RequestMensagemCB first using batched multi-row SQL
+ *   upserts, then secondary catalogs within `timeBudgetMs`. Respects per-endpoint minimum intervals,
+ *   ErrorRequest codigo=7 (7m cooldown), codigo=2 (preserves previous snapshot), and Fleet Gate.
+ */
+export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunResult> {
   const nowIso = formatIsoBrt(new Date());
+  const startedAtMs = Date.now();
+  const timeBudgetMs = options?.timeBudgetMs ?? 45_000;
 
   if (!isLiveTrucksControlConfigured()) {
     await ensureDemoDataSeeded();
@@ -185,10 +535,17 @@ export async function runGuardedSync(): Promise<SyncRunResult> {
     const errors: Array<{ endpoint: string; code: string; message: string }> = [];
     let messagesInserted = 0;
 
+    const withinBudget = () => Date.now() - startedAtMs < timeBudgetMs;
+
     const tryEndpoint = async (
       endpoint: keyof typeof INTERVAL_MS,
-      runner: (state: SyncStateRow | null) => Promise<void>
+      runner: (state: SyncStateRow | null) => Promise<void>,
+      critical = false
     ) => {
+      if (!critical && !withinBudget()) {
+        skipped.push({ endpoint, reason: "orcamento_tempo_ciclo" });
+        return;
+      }
       const state = await getEndpointState(endpoint);
       const check = canRunEndpoint(state, Date.now());
       if (!check.ok) {
@@ -204,198 +561,18 @@ export async function runGuardedSync(): Promise<SyncRunResult> {
       }
     };
 
-    // 1. Server time heartbeat
-    await tryEndpoint("RequestDataHoraServidor", async () => {
-      const { dataHora, durationMs } = await fetchServerTime();
-      await recordEndpointSuccess(
-        "RequestDataHoraServidor",
-        INTERVAL_MS.RequestDataHoraServidor,
-        durationMs,
-        dataHora ? 1 : 0,
-        undefined,
-        dataHora ? { serverTime: dataHora } : undefined
-      );
-    });
+    // 1. CRITICAL: Active vehicles first so the Fleet Gate opens immediately on cold start
+    await tryEndpoint(
+      "RequestVeiculo",
+      async () => {
+        const { items, durationMs } = await fetchActiveVehicles();
+        await upsertActiveVehiclesBatch(items);
+        await recordEndpointSuccess("RequestVeiculo", INTERVAL_MS.RequestVeiculo, durationMs, items.length);
+      },
+      true
+    );
 
-    // 2. Active vehicles (every 10 min)
-    await tryEndpoint("RequestVeiculo", async () => {
-      const { items, durationMs } = await fetchActiveVehicles();
-      for (const v of items) {
-        await sql(
-          `INSERT INTO tc_vehicles (
-             vei_id, placa, chassi, eqp, vs, t_mac, t_cmd, mot_atual,
-             val_espelhamento, v_manut, status_espelhamento, updated_at
-           )
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ativo',NOW())
-           ON CONFLICT (vei_id) DO UPDATE SET
-             placa = EXCLUDED.placa,
-             chassi = EXCLUDED.chassi,
-             eqp = EXCLUDED.eqp,
-             vs = EXCLUDED.vs,
-             t_mac = EXCLUDED.t_mac,
-             t_cmd = EXCLUDED.t_cmd,
-             mot_atual = COALESCE(EXCLUDED.mot_atual, tc_vehicles.mot_atual),
-             val_espelhamento = EXCLUDED.val_espelhamento,
-             v_manut = EXCLUDED.v_manut,
-             status_espelhamento = 'ativo',
-             updated_at = NOW()`,
-          [
-            v.veiId,
-            v.placa,
-            v.chassi,
-            v.eqp,
-            v.vs,
-            v.tMac,
-            v.tCmd,
-            v.motAtual,
-            v.valEspelhamento,
-            v.vManut,
-          ]
-        );
-      }
-      await recordEndpointSuccess("RequestVeiculo", INTERVAL_MS.RequestVeiculo, durationMs, items.length);
-    });
-
-    // 3. Pending mirroring vehicles (every 10 min)
-    await tryEndpoint("RequestEspelhamentoPendenteVeiculo", async () => {
-      const { items, durationMs } = await fetchPendingMirroringVehicles();
-      const pendingIds = items.map((p) => p.veiId);
-      for (const p of items) {
-        await sql(
-          `INSERT INTO tc_vehicles (
-             vei_id, placa, val_espelhamento, prop_nome, status_espelhamento, updated_at
-           )
-           VALUES ($1,$2,$3,$4,'pendente',NOW())
-           ON CONFLICT (vei_id) DO UPDATE SET
-             placa = EXCLUDED.placa,
-             val_espelhamento = COALESCE(EXCLUDED.val_espelhamento, tc_vehicles.val_espelhamento),
-             prop_nome = COALESCE(EXCLUDED.prop_nome, tc_vehicles.prop_nome),
-             status_espelhamento = CASE
-               WHEN tc_vehicles.status_espelhamento = 'ativo' THEN 'ativo'
-               ELSE 'pendente'
-             END,
-             updated_at = NOW()`,
-          [p.veiId, p.placa, p.valEspelhamento, p.propNome]
-        );
-      }
-      // Clean stale pending entries that are no longer pending
-      if (pendingIds.length === 0) {
-        await sql("DELETE FROM tc_vehicles WHERE status_espelhamento = 'pendente'");
-      } else {
-        await sql(
-          "DELETE FROM tc_vehicles WHERE status_espelhamento = 'pendente' AND NOT (vei_id = ANY($1::bigint[]))",
-          [pendingIds]
-        );
-      }
-      await recordEndpointSuccess(
-        "RequestEspelhamentoPendenteVeiculo",
-        INTERVAL_MS.RequestEspelhamentoPendenteVeiculo,
-        durationMs,
-        items.length
-      );
-    });
-
-    // 4. Accessory catalog (every 30 min)
-    await tryEndpoint("RequestAcessorio", async () => {
-      const { items, durationMs } = await fetchAccessoryCatalog();
-      for (const a of items) {
-        await sql(
-          `INSERT INTO tc_accessories_catalog (acv_id, descricao, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (acv_id) DO UPDATE SET descricao = EXCLUDED.descricao, updated_at = NOW()`,
-          [a.acvId, a.descricao]
-        );
-      }
-      await recordEndpointSuccess("RequestAcessorio", INTERVAL_MS.RequestAcessorio, durationMs, items.length);
-    });
-
-    // 5. Vehicle accessories (every 10 min)
-    await tryEndpoint("RequestAcessorioVeiculo", async () => {
-      const { items, durationMs } = await fetchVehicleAccessories();
-      const byVehicle = new Map<number, number[]>();
-      for (const link of items) {
-        const list = byVehicle.get(link.veiId) ?? [];
-        list.push(link.acvId);
-        byVehicle.set(link.veiId, list);
-      }
-      for (const [veiId, acvIds] of byVehicle.entries()) {
-        const fms = acvIds.includes(33);
-        await sql(
-          `UPDATE tc_vehicles
-           SET acessorios_json = $2::jsonb, fms_ativo = $3, updated_at = NOW()
-           WHERE vei_id = $1`,
-          [veiId, JSON.stringify(acvIds), fms]
-        );
-      }
-      await recordEndpointSuccess(
-        "RequestAcessorioVeiculo",
-        INTERVAL_MS.RequestAcessorioVeiculo,
-        durationMs,
-        items.length
-      );
-    });
-
-    // 6. Macro groups & items (every 30 min)
-    await tryEndpoint("RequestGrupoMacro", async () => {
-      const { items, durationMs } = await fetchMacroGroups();
-      for (const g of items) {
-        await sql(
-          `INSERT INTO tc_macro_groups (tgr_id, nm, d_grupo, tp, emb, tec, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,NOW())
-           ON CONFLICT (tgr_id) DO UPDATE SET
-             nm = EXCLUDED.nm,
-             d_grupo = EXCLUDED.d_grupo,
-             tp = EXCLUDED.tp,
-             emb = EXCLUDED.emb,
-             tec = EXCLUDED.tec,
-             updated_at = NOW()`,
-          [g.tgrId, g.nm, g.dGrupo, g.tp, g.emb, g.tec]
-        );
-      }
-      await recordEndpointSuccess("RequestGrupoMacro", INTERVAL_MS.RequestGrupoMacro, durationMs, items.length);
-    });
-
-    await tryEndpoint("RequestItemMacro", async () => {
-      const { items, durationMs } = await fetchMacroItems();
-      for (const it of items) {
-        await sql(
-          `INSERT INTO tc_macro_items (tfr_id, tgr_id, cod, nm, funcao_jornada, tp, dir, exc, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
-           ON CONFLICT (tfr_id) DO UPDATE SET
-             tgr_id = EXCLUDED.tgr_id,
-             cod = EXCLUDED.cod,
-             nm = EXCLUDED.nm,
-             funcao_jornada = EXCLUDED.funcao_jornada,
-             tp = EXCLUDED.tp,
-             dir = EXCLUDED.dir,
-             exc = EXCLUDED.exc,
-             updated_at = NOW()`,
-          [it.tfrId, it.tgrId, it.cod, it.nm, it.funcaoJornada, it.tp, it.dir, it.exc]
-        );
-      }
-      await recordEndpointSuccess("RequestItemMacro", INTERVAL_MS.RequestItemMacro, durationMs, items.length);
-    });
-
-    // 7. Embedded macro groups per vehicle (every 10 min)
-    await tryEndpoint("RequestGrupoMacroEmbarcado", async () => {
-      const { items, durationMs } = await fetchEmbeddedMacroGroups();
-      for (const emb of items) {
-        await sql(
-          `UPDATE tc_vehicles
-           SET ativo_vc_tgr_id = $2, ativo_cv_tgr_id = $3, updated_at = NOW()
-           WHERE vei_id = $1`,
-          [emb.veiId, emb.ativoVcTgrId, emb.ativoCvTgrId]
-        );
-      }
-      await recordEndpointSuccess(
-        "RequestGrupoMacroEmbarcado",
-        INTERVAL_MS.RequestGrupoMacroEmbarcado,
-        durationMs,
-        items.length
-      );
-    });
-
-    // 8. FLEET GATE: NEVER call RequestMensagemCB when active vehicles = 0
+    // 2. CRITICAL + FLEET GATE: NEVER call RequestMensagemCB when active vehicles = 0
     const activeCountRes = await sql<{ cnt: string }>(
       "SELECT COUNT(*)::text AS cnt FROM tc_vehicles WHERE status_espelhamento = 'ativo'"
     );
@@ -413,68 +590,97 @@ export async function runGuardedSync(): Promise<SyncRunResult> {
            updated_at = NOW()`
       );
     } else {
-      await tryEndpoint("RequestMensagemCB", async (state) => {
-        const lastMid = Number(state?.ultimo_mid ?? "1") || 1;
-        const { items, maxMid, durationMs } = await fetchMessagesCB(lastMid);
+      await tryEndpoint(
+        "RequestMensagemCB",
+        async (state) => {
+          const lastMid = Number(state?.ultimo_mid ?? "1") || 1;
+          const { items, maxMid, durationMs } = await fetchMessagesCB(lastMid);
 
-        for (const m of items) {
+          messagesInserted = await upsertMessagesBatch(items);
+
+          // Retention policy: prune position-only (tp_msg=2) messages older than 30 days
           await sql(
-            `INSERT INTO tc_messages (
-               m_id, vei_id, dt, dt_inc, tp_msg, ori, lat, lon, mun, uf, rod, rua,
-               vel, evt4, odm, rpm, bat, mot_id, mot_nome, tfr_id, d_mac,
-               evt54, evt59, m_log, evt_json
-             ) VALUES (
-               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-               $13,$14,$15,$16,$17,$18,$19,$20,$21,
-               $22,$23,$24,$25::jsonb
-             ) ON CONFLICT (m_id) DO NOTHING`,
-            [
-              m.mId,
-              m.veiId,
-              m.dtIso,
-              m.dtIncIso,
-              m.tpMsg,
-              m.ori,
-              m.lat,
-              m.lon,
-              m.mun,
-              m.uf,
-              m.rod,
-              m.rua,
-              m.vel,
-              m.evt4,
-              m.odm,
-              m.rpm,
-              m.bat,
-              m.motId,
-              m.motNome,
-              m.tfrId,
-              m.dMac,
-              m.evt54,
-              m.evt59,
-              m.mLog,
-              JSON.stringify(m.evtJson),
-            ]
+            `DELETE FROM tc_messages
+             WHERE tp_msg = 2 AND dt < NOW() - ($1::int * INTERVAL '1 day')`,
+            [RETENTION_DAYS]
           );
-          messagesInserted++;
-        }
 
-        // Retention policy: prune position-only (tp_msg=2) messages older than 30 days
-        await sql(
-          `DELETE FROM tc_messages
-           WHERE tp_msg = 2 AND dt < NOW() - ($1::int * INTERVAL '1 day')`,
-          [RETENTION_DAYS]
-        );
-
-        await recordEndpointSuccess(
-          "RequestMensagemCB",
-          INTERVAL_MS.RequestMensagemCB,
-          durationMs,
-          items.length,
-          maxMid
-        );
-      });
+          await recordEndpointSuccess(
+            "RequestMensagemCB",
+            INTERVAL_MS.RequestMensagemCB,
+            durationMs,
+            items.length,
+            maxMid
+          );
+        },
+        true
+      );
     }
+
+    // 3. Secondary catalogs: macro groups, macro items, embedded macro groups
+    await tryEndpoint("RequestGrupoMacro", async () => {
+      const { items, durationMs } = await fetchMacroGroups();
+      await upsertMacroGroupsBatch(items);
+      await recordEndpointSuccess("RequestGrupoMacro", INTERVAL_MS.RequestGrupoMacro, durationMs, items.length);
+    });
+
+    await tryEndpoint("RequestItemMacro", async () => {
+      const { items, durationMs } = await fetchMacroItems();
+      await upsertMacroItemsBatch(items);
+      await recordEndpointSuccess("RequestItemMacro", INTERVAL_MS.RequestItemMacro, durationMs, items.length);
+    });
+
+    await tryEndpoint("RequestGrupoMacroEmbarcado", async () => {
+      const { items, durationMs } = await fetchEmbeddedMacroGroups();
+      await updateEmbeddedMacroGroupsBatch(items);
+      await recordEndpointSuccess(
+        "RequestGrupoMacroEmbarcado",
+        INTERVAL_MS.RequestGrupoMacroEmbarcado,
+        durationMs,
+        items.length
+      );
+    });
+
+    // 4. Secondary catalogs: pending mirroring, accessories, server heartbeat
+    await tryEndpoint("RequestEspelhamentoPendenteVeiculo", async () => {
+      const { items, durationMs } = await fetchPendingMirroringVehicles();
+      await upsertPendingVehiclesBatch(items);
+      await recordEndpointSuccess(
+        "RequestEspelhamentoPendenteVeiculo",
+        INTERVAL_MS.RequestEspelhamentoPendenteVeiculo,
+        durationMs,
+        items.length
+      );
+    });
+
+    await tryEndpoint("RequestAcessorio", async () => {
+      const { items, durationMs } = await fetchAccessoryCatalog();
+      await upsertAccessoryCatalogBatch(items);
+      await recordEndpointSuccess("RequestAcessorio", INTERVAL_MS.RequestAcessorio, durationMs, items.length);
+    });
+
+    await tryEndpoint("RequestAcessorioVeiculo", async () => {
+      const { items, durationMs } = await fetchVehicleAccessories();
+      await updateVehicleAccessoriesBatch(items);
+      await recordEndpointSuccess(
+        "RequestAcessorioVeiculo",
+        INTERVAL_MS.RequestAcessorioVeiculo,
+        durationMs,
+        items.length
+      );
+    });
+
+    await tryEndpoint("RequestDataHoraServidor", async () => {
+      const { dataHora, durationMs } = await fetchServerTime();
+      await recordEndpointSuccess(
+        "RequestDataHoraServidor",
+        INTERVAL_MS.RequestDataHoraServidor,
+        durationMs,
+        dataHora ? 1 : 0,
+        undefined,
+        dataHora ? { serverTime: dataHora } : undefined
+      );
+    });
 
     return {
       mode: "live" as DataMode,
@@ -502,4 +708,61 @@ export async function runGuardedSync(): Promise<SyncRunResult> {
   }
 
   return lockResult.value;
+}
+
+/**
+ * Awaits a guarded sync synchronously when in live mode and the local Postgres cache is empty
+ * or due for a scheduled refresh (RequestVeiculo / RequestMensagemCB).
+ * Safe on serverless runtimes because work completes before the HTTP response is sent.
+ */
+export async function syncIfNeeded(options?: SyncRunOptions): Promise<SyncRunResult | null> {
+  if (!isLiveTrucksControlConfigured()) {
+    await ensureDemoDataSeeded();
+    return null;
+  }
+
+  const [activeRows, stateRows] = await Promise.all([
+    sql<{ cnt: string }>(
+      "SELECT COUNT(*)::text AS cnt FROM tc_vehicles WHERE status_espelhamento = 'ativo'"
+    ),
+    sql<SyncStateRow>(
+      `SELECT endpoint, ultimo_mid::text, last_sync_at::text, next_allowed_at::text, cooldown_until::text
+       FROM tc_sync_state
+       WHERE endpoint IN ('RequestVeiculo', 'RequestMensagemCB', 'RequestGrupoMacro')`
+    ),
+  ]);
+
+  const activeCount = Number(activeRows[0]?.cnt ?? "0");
+  const byEndpoint = new Map(stateRows.map((r) => [r.endpoint, r]));
+  const nowMs = Date.now();
+
+  const veiculoDue = canRunEndpoint(byEndpoint.get("RequestVeiculo") ?? null, nowMs).ok;
+  const msgDue = canRunEndpoint(byEndpoint.get("RequestMensagemCB") ?? null, nowMs).ok;
+  const catalogsMissing =
+    activeCount > 0 &&
+    !byEndpoint.get("RequestGrupoMacro")?.last_sync_at &&
+    canRunEndpoint(byEndpoint.get("RequestGrupoMacro") ?? null, nowMs).ok;
+
+  const shouldSync =
+    (activeCount === 0 && veiculoDue) ||
+    (activeCount > 0 && (msgDue || veiculoDue || catalogsMissing));
+
+  if (!shouldSync) {
+    return null;
+  }
+
+  const res = await runGuardedSync({ timeBudgetMs: options?.timeBudgetMs ?? 24_000 });
+
+  // If another concurrent request holds the cold-start lock, wait briefly for it to commit vehicles
+  if (!res.lockAcquired && activeCount === 0) {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const check = await sql<{ cnt: string }>(
+        "SELECT COUNT(*)::text AS cnt FROM tc_vehicles WHERE status_espelhamento = 'ativo'"
+      );
+      if (Number(check[0]?.cnt ?? "0") > 0) break;
+    }
+  }
+
+  return res;
 }

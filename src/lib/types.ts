@@ -70,6 +70,7 @@ export interface FleetLiveResponse {
   mode: DataMode;
   generatedAtIso: string;
   lastSyncAtIso: string | null;
+  syncWarning?: string | null;
   kpis: FleetLiveKpis;
   macroGroups: Array<{ tgrId: number; nm: string; count: number }>;
   vehicles: FleetLiveVehicle[];
