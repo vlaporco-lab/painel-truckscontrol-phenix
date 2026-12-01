@@ -1,8 +1,15 @@
-import { gunzipSync } from "node:zlib";
-import { unzipSync } from "fflate";
+import { gunzipSync, inflateRawSync } from "node:zlib";
 import { XMLParser } from "fast-xml-parser";
 import { resolveJourneyFunction } from "./phenix-macros";
 import type { JourneyFunction } from "./types";
+
+const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024; // 64 MB safety cap (defends against ZIP bombs)
+const ZIP_SIG_LFH = 0x04034b50;
+const ZIP_SIG_CDH = 0x02014b50;
+const ZIP_SIG_EOCD = 0x06054b50;
+const ZIP_SIG_ZIP64_LOCATOR = 0x07064b50;
+const ZIP_SIG_ZIP64_EOCD = 0x06064b50;
+const UINT32_MAX = 0xffffffff;
 
 export const TRUCKSCONTROL_ENDPOINT = "https://webservice.newrastreamentoonline.com.br";
 
@@ -51,11 +58,234 @@ function escapeXml(value: string): string {
 }
 
 function decodeXmlBytes(bytes: Uint8Array): string {
-  const asciiHead = Buffer.from(bytes.subarray(0, Math.min(200, bytes.length))).toString("latin1");
+  const nodeBuf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const asciiHead = nodeBuf.subarray(0, Math.min(200, nodeBuf.length)).toString("latin1");
   const isLatin1 = /encoding=["']iso-8859-1["']/i.test(asciiHead);
-  return Buffer.from(bytes)
+  return nodeBuf
     .toString(isLatin1 ? "latin1" : "utf8")
     .replace(/^\uFEFF/, "");
+}
+
+function readSafeUint64LE(buf: Buffer, offset: number): number {
+  if (offset + 8 > buf.length) return -1;
+  const low = buf.readUInt32LE(offset);
+  const high = buf.readUInt32LE(offset + 4);
+  const val = high * 4294967296 + low;
+  return Number.isSafeInteger(val) ? val : -1;
+}
+
+/**
+ * Parses ZIP64 Extra Field (0x0001) on a Central Directory entry whenever any
+ * 32-bit size/offset field carries the 0xFFFFFFFF sentinel — regardless of whether
+ * a ZIP64 EOCD Locator is present (e.g. .NET SharpZipLib / DotNetZip streaming ZIPs).
+ */
+function resolveZip64EntryFields(
+  buf: Buffer,
+  extraOffset: number,
+  extraLen: number,
+  compSize32: number,
+  uncompSize32: number,
+  localOffset32: number
+): { compSize: number; localOffset: number } {
+  const needUncomp = uncompSize32 === UINT32_MAX;
+  const needComp = compSize32 === UINT32_MAX;
+  const needOffset = localOffset32 === UINT32_MAX;
+
+  let compSize = needComp ? -1 : compSize32;
+  let localOffset = needOffset ? -1 : localOffset32;
+
+  if (!needUncomp && !needComp && !needOffset) {
+    return { compSize, localOffset };
+  }
+
+  const end = Math.min(buf.length, extraOffset + extraLen);
+  let pos = extraOffset;
+  while (pos + 4 <= end) {
+    const headerId = buf.readUInt16LE(pos);
+    const dataSize = buf.readUInt16LE(pos + 2);
+    const dataStart = pos + 4;
+    const dataEnd = Math.min(end, dataStart + dataSize);
+
+    if (headerId === 0x0001) {
+      let cursor = dataStart;
+      // PKWARE APPNOTE 4.5.3 strict order: uncompressed size, compressed size, local header offset
+      if (needUncomp) {
+        cursor += 8; // Intentionally ignored for allocation; inflateRawSync grows dynamically
+      }
+      if (needComp && cursor + 8 <= dataEnd) {
+        compSize = readSafeUint64LE(buf, cursor);
+        cursor += 8;
+      }
+      if (needOffset && cursor + 8 <= dataEnd) {
+        localOffset = readSafeUint64LE(buf, cursor);
+      }
+      break;
+    }
+
+    pos = dataStart + dataSize;
+  }
+
+  return { compSize, localOffset };
+}
+
+interface ParsedZipEntry {
+  name: string;
+  method: number;
+  compSize: number;
+  localOffset: number;
+}
+
+function findEocdOffset(buf: Buffer): number {
+  const minPos = Math.max(0, buf.length - 65557);
+  for (let pos = buf.length - 22; pos >= minPos; pos--) {
+    if (buf.readUInt32LE(pos) !== ZIP_SIG_EOCD) continue;
+    const commentLen = buf.readUInt16LE(pos + 20);
+    if (pos + 22 + commentLen === buf.length) {
+      return pos;
+    }
+  }
+  // Relaxed fallback if trailing bytes exist after EOCD
+  for (let pos = buf.length - 22; pos >= minPos; pos--) {
+    if (buf.readUInt32LE(pos) === ZIP_SIG_EOCD) return pos;
+  }
+  return -1;
+}
+
+function decompressZipPayload(
+  buf: Buffer,
+  method: number,
+  dataStart: number,
+  compSize: number,
+  fallbackEnd: number
+): Buffer {
+  if (dataStart < 0 || dataStart > buf.length) {
+    throw new Error("Cabeçalho ZIP inválido retornado pelo WebService TrucksControl.");
+  }
+
+  const hasExactComp =
+    (method === 0 ? compSize >= 0 : compSize > 0) &&
+    compSize !== UINT32_MAX &&
+    dataStart + compSize <= buf.length;
+  const sliceEnd = hasExactComp ? dataStart + compSize : Math.min(buf.length, fallbackEnd);
+  const payload = buf.subarray(dataStart, Math.max(dataStart, sliceEnd));
+
+  if (method === 0) {
+    if (payload.length > MAX_DECOMPRESSED_BYTES) {
+      throw new Error("Entrada ZIP excede o limite de segurança de descompactação.");
+    }
+    return payload;
+  }
+
+  if (method === 8) {
+    // Native C++ zlib inflateRaw dynamically sizes output and never trusts header uncompressedSize
+    return inflateRawSync(payload, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+  }
+
+  throw new Error(`Método de compressão ZIP não suportado (${method}).`);
+}
+
+/**
+ * Extracts the XML entry from a ZIP buffer using native `node:zlib` (`inflateRawSync`).
+ * Handles standard ZIP, Data Descriptor (bit 3), ZIP64 EOCD, and .NET SharpZipLib/DotNetZip
+ * ZIP64 entry headers (0xFFFFFFFF sentinel + 0x0001 extra field without ZIP64 EOCD locator)
+ * without ever pre-allocating untrusted `uncompressedSize` headers.
+ */
+function extractFirstXmlFromZip(buf: Buffer): Buffer {
+  const eocdPos = findEocdOffset(buf);
+
+  if (eocdPos >= 0) {
+    let entryCount = buf.readUInt16LE(eocdPos + 10);
+    let cdOffset = buf.readUInt32LE(eocdPos + 16);
+
+    // Check optional ZIP64 EOCD Locator immediately preceding EOCD
+    if (eocdPos >= 20 && buf.readUInt32LE(eocdPos - 20) === ZIP_SIG_ZIP64_LOCATOR) {
+      const z64EocdOffset = readSafeUint64LE(buf, eocdPos - 12);
+      if (
+        z64EocdOffset >= 0 &&
+        z64EocdOffset + 56 <= buf.length &&
+        buf.readUInt32LE(z64EocdOffset) === ZIP_SIG_ZIP64_EOCD
+      ) {
+        const z64Entries = readSafeUint64LE(buf, z64EocdOffset + 32);
+        const z64CdOffset = readSafeUint64LE(buf, z64EocdOffset + 48);
+        if (z64Entries >= 0) entryCount = z64Entries;
+        if (z64CdOffset >= 0) cdOffset = z64CdOffset;
+      }
+    }
+
+    if (cdOffset >= 0 && cdOffset < buf.length && entryCount > 0) {
+      const entries: ParsedZipEntry[] = [];
+      let pos = cdOffset;
+
+      for (let i = 0; i < entryCount && pos + 46 <= buf.length; i++) {
+        if (buf.readUInt32LE(pos) !== ZIP_SIG_CDH) break;
+        const flags = buf.readUInt16LE(pos + 8);
+        const method = buf.readUInt16LE(pos + 10);
+        const compSize32 = buf.readUInt32LE(pos + 20);
+        const uncompSize32 = buf.readUInt32LE(pos + 24);
+        const nameLen = buf.readUInt16LE(pos + 28);
+        const extraLen = buf.readUInt16LE(pos + 30);
+        const commentLen = buf.readUInt16LE(pos + 32);
+        const localOffset32 = buf.readUInt32LE(pos + 42);
+
+        const nameStart = pos + 46;
+        const extraStart = nameStart + nameLen;
+        const nextPos = extraStart + extraLen + commentLen;
+        if (nextPos > buf.length) break;
+
+        const name = buf
+          .subarray(nameStart, extraStart)
+          .toString(flags & 0x0800 ? "utf8" : "latin1");
+        const { compSize, localOffset } = resolveZip64EntryFields(
+          buf,
+          extraStart,
+          extraLen,
+          compSize32,
+          uncompSize32,
+          localOffset32
+        );
+
+        if (!name.endsWith("/") && localOffset >= 0 && localOffset + 30 <= buf.length) {
+          entries.push({ name, method, compSize, localOffset });
+        }
+        pos = nextPos;
+      }
+
+      if (entries.length > 0) {
+        const chosen =
+          entries.find((e) => e.name.toLowerCase().endsWith(".xml")) ?? entries[0];
+        if (buf.readUInt32LE(chosen.localOffset) !== ZIP_SIG_LFH) {
+          throw new Error("Assinatura de cabeçalho local ZIP inválida.");
+        }
+        const lfhNameLen = buf.readUInt16LE(chosen.localOffset + 26);
+        const lfhExtraLen = buf.readUInt16LE(chosen.localOffset + 28);
+        const dataStart = chosen.localOffset + 30 + lfhNameLen + lfhExtraLen;
+        return decompressZipPayload(
+          buf,
+          chosen.method,
+          dataStart,
+          chosen.compSize,
+          cdOffset > dataStart ? cdOffset : buf.length
+        );
+      }
+    }
+  }
+
+  // Fallback for streaming ZIP lacking EOCD: read directly from Local File Header at offset 0
+  if (buf.length >= 30 && buf.readUInt32LE(0) === ZIP_SIG_LFH) {
+    const flags = buf.readUInt16LE(6);
+    const method = buf.readUInt16LE(8);
+    const compSize32 = buf.readUInt32LE(18);
+    const nameLen = buf.readUInt16LE(26);
+    const extraLen = buf.readUInt16LE(28);
+    const dataStart = 30 + nameLen + extraLen;
+    const hasDataDescriptor = (flags & 0x0008) !== 0;
+    const compSize = hasDataDescriptor || compSize32 === UINT32_MAX ? -1 : compSize32;
+    return decompressZipPayload(buf, method, dataStart, compSize, buf.length);
+  }
+
+  throw new Error("Resposta ZIP vazia ou inválida do WebService TrucksControl.");
 }
 
 /**
@@ -66,20 +296,15 @@ function decodeXmlBytes(bytes: Uint8Array): string {
  */
 export function extractXmlFromBuffer(buf: Buffer): { xml: string; format: "zip" | "gzip" | "plain_xml" } {
   if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
-    const entries = unzipSync(new Uint8Array(buf));
-    const names = Object.keys(entries);
-    if (names.length === 0) {
-      throw new Error("Resposta ZIP vazia do WebService TrucksControl.");
-    }
-    const xmlEntryName = names.find((n) => n.toLowerCase().endsWith(".xml")) ?? names[0];
+    const xmlBytes = extractFirstXmlFromZip(buf);
     return {
-      xml: decodeXmlBytes(entries[xmlEntryName]),
+      xml: decodeXmlBytes(xmlBytes),
       format: "zip",
     };
   }
 
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-    const unzipped = gunzipSync(buf);
+    const unzipped = gunzipSync(buf, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
     return {
       xml: decodeXmlBytes(unzipped),
       format: "gzip",

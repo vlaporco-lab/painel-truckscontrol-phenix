@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { PGlite } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
 
 const globalForDb = globalThis as unknown as {
@@ -18,7 +18,9 @@ export function isUsingPostgres(): boolean {
 }
 
 async function startLocalPglite(): Promise<PGlite> {
-  const db = new PGlite();
+  // Dynamically imported only when DATABASE_URL is unset so production never loads PGlite WASM
+  const { PGlite: PGliteCtor } = await import("@electric-sql/pglite");
+  const db = new PGliteCtor();
   const migrationsDir = path.join(process.cwd(), "migrations");
   const files = (await readdir(migrationsDir).catch(() => []))
     .filter((f) => f.endsWith(".sql"))

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gzipSync } from "node:zlib";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import { zipSync, strToU8 } from "fflate";
 import { computeVehicleIdleAndSpeed } from "../src/lib/idle-engine.ts";
 import {
@@ -286,4 +286,209 @@ test("Upserts em lote (veículos, mensagens, acessórios, macros) e lease lock n
   );
   const warning = await getCriticalSyncWarning();
   assert.ok(warning && warning.includes("código 7"));
+});
+
+test("extractXmlFromBuffer: ZIP .NET SharpZipLib (ZIP64 0xFFFFFFFF sem locator), Data Descriptor, ZIP64 EOCD e STORED", () => {
+  const xmlText =
+    `<?xml version="1.0" encoding="ISO-8859-1"?><ResponseVeiculo><Veiculo><veiID>86196</veiID><placa>PHX1A01</placa><mot>JOÃO</mot></Veiculo></ResponseVeiculo>`;
+  const xmlBytes = Buffer.from(xmlText, "latin1");
+  const comp = deflateRawSync(xmlBytes);
+  const name = Buffer.from("ResponseVeiculo.xml", "utf8");
+
+  // 1. SharpZipLib / DotNetZip streaming ZIP64 entry (0xFFFFFFFF + extra 0x0001) WITHOUT ZIP64 EOCD locator
+  //    (fflate.unzipSync allocates 4.29 GB here -> RangeError: Array buffer allocation failed in serverless)
+  {
+    const z64 = Buffer.alloc(20);
+    z64.writeUInt16LE(0x0001, 0);
+    z64.writeUInt16LE(16, 2);
+    z64.writeBigUInt64LE(BigInt(xmlBytes.length), 4);
+    z64.writeBigUInt64LE(BigInt(comp.length), 12);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(45, 4);
+    lfh.writeUInt16LE(0x0008, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(0xffffffff, 18);
+    lfh.writeUInt32LE(0xffffffff, 22);
+    lfh.writeUInt16LE(name.length, 26);
+    lfh.writeUInt16LE(z64.length, 28);
+
+    const dd = Buffer.alloc(24);
+    dd.writeUInt32LE(0x08074b50, 0);
+    dd.writeBigUInt64LE(BigInt(comp.length), 8);
+    dd.writeBigUInt64LE(BigInt(xmlBytes.length), 16);
+
+    const cdOffset = lfh.length + name.length + z64.length + comp.length + dd.length;
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(45, 4);
+    cdh.writeUInt16LE(45, 6);
+    cdh.writeUInt16LE(0x0008, 8);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt32LE(0xffffffff, 20);
+    cdh.writeUInt32LE(0xffffffff, 24);
+    cdh.writeUInt16LE(name.length, 28);
+    cdh.writeUInt16LE(z64.length, 30);
+    cdh.writeUInt32LE(0, 42);
+
+    const cdSize = cdh.length + name.length + z64.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    const zipBuf = Buffer.concat([lfh, name, z64, comp, dd, cdh, name, z64, eocd]);
+    const res = extractXmlFromBuffer(zipBuf);
+    assert.equal(res.format, "zip");
+    assert.equal(res.xml, xmlText);
+  }
+
+  // 2. ZIP with Data Descriptor (bit 3, local sizes=0) and real sizes in Central Directory
+  {
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0008, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(0, 18);
+    lfh.writeUInt32LE(0, 22);
+    lfh.writeUInt16LE(name.length, 26);
+
+    const dd = Buffer.alloc(16);
+    dd.writeUInt32LE(0x08074b50, 0);
+    dd.writeUInt32LE(comp.length, 8);
+    dd.writeUInt32LE(xmlBytes.length, 12);
+
+    const cdOffset = lfh.length + name.length + comp.length + dd.length;
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0008, 8);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt32LE(comp.length, 20);
+    cdh.writeUInt32LE(xmlBytes.length, 24);
+    cdh.writeUInt16LE(name.length, 28);
+    cdh.writeUInt32LE(0, 42);
+
+    const cdSize = cdh.length + name.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    const zipBuf = Buffer.concat([lfh, name, comp, dd, cdh, name, eocd]);
+    const res = extractXmlFromBuffer(zipBuf);
+    assert.equal(res.format, "zip");
+    assert.equal(res.xml, xmlText);
+  }
+
+  // 3. Sentinel uncompressedSize = 0xFFFFFFFF WITHOUT ZIP64 extra field (must never allocate 4 GB)
+  {
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(comp.length, 18);
+    lfh.writeUInt32LE(0xffffffff, 22);
+    lfh.writeUInt16LE(name.length, 26);
+
+    const cdOffset = lfh.length + name.length + comp.length;
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt32LE(comp.length, 20);
+    cdh.writeUInt32LE(0xffffffff, 24);
+    cdh.writeUInt16LE(name.length, 28);
+    cdh.writeUInt32LE(0, 42);
+
+    const cdSize = cdh.length + name.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    const zipBuf = Buffer.concat([lfh, name, comp, cdh, name, eocd]);
+    const res = extractXmlFromBuffer(zipBuf);
+    assert.equal(res.format, "zip");
+    assert.equal(res.xml, xmlText);
+  }
+
+  // 4. Full ZIP64 EOCD Record + ZIP64 EOCD Locator + STORED entry + UTF-8 BOM
+  {
+    const utf8BomXml = `\uFEFF<?xml version="1.0" encoding="UTF-8"?><ResponseVeiculo><Veiculo><veiID>1</veiID></Veiculo></ResponseVeiculo>`;
+    const rawEntry = Buffer.from(utf8BomXml, "utf8");
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(45, 4);
+    lfh.writeUInt16LE(0, 8); // STORED
+    lfh.writeUInt32LE(rawEntry.length, 18);
+    lfh.writeUInt32LE(rawEntry.length, 22);
+    lfh.writeUInt16LE(name.length, 26);
+
+    const cdOffset = lfh.length + name.length + rawEntry.length;
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(45, 4);
+    cdh.writeUInt16LE(45, 6);
+    cdh.writeUInt16LE(0, 10); // STORED
+    cdh.writeUInt32LE(rawEntry.length, 20);
+    cdh.writeUInt32LE(rawEntry.length, 24);
+    cdh.writeUInt16LE(name.length, 28);
+    cdh.writeUInt32LE(0, 42);
+
+    const cdSize = cdh.length + name.length;
+    const z64EocdOffset = cdOffset + cdSize;
+    const z64Eocd = Buffer.alloc(56);
+    z64Eocd.writeUInt32LE(0x06064b50, 0);
+    z64Eocd.writeBigUInt64LE(44n, 4);
+    z64Eocd.writeUInt16LE(45, 12);
+    z64Eocd.writeUInt16LE(45, 14);
+    z64Eocd.writeBigUInt64LE(1n, 24);
+    z64Eocd.writeBigUInt64LE(1n, 32);
+    z64Eocd.writeBigUInt64LE(BigInt(cdSize), 40);
+    z64Eocd.writeBigUInt64LE(BigInt(cdOffset), 48);
+
+    const z64Locator = Buffer.alloc(20);
+    z64Locator.writeUInt32LE(0x07064b50, 0);
+    z64Locator.writeBigUInt64LE(BigInt(z64EocdOffset), 8);
+    z64Locator.writeUInt32LE(1, 16);
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0xffff, 8);
+    eocd.writeUInt16LE(0xffff, 10);
+    eocd.writeUInt32LE(0xffffffff, 12);
+    eocd.writeUInt32LE(0xffffffff, 16);
+
+    const zipBuf = Buffer.concat([lfh, name, rawEntry, cdh, name, z64Eocd, z64Locator, eocd]);
+    const res = extractXmlFromBuffer(zipBuf);
+    assert.equal(res.format, "zip");
+    assert.equal(res.xml.startsWith("<?xml"), true);
+    assert.ok(res.xml.includes("<veiID>1</veiID>"));
+  }
+
+  // 5. Streaming ZIP without EOCD (Local File Header fallback with Data Descriptor)
+  {
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0008, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt16LE(name.length, 26);
+
+    const zipBuf = Buffer.concat([lfh, name, comp]);
+    const res = extractXmlFromBuffer(zipBuf);
+    assert.equal(res.format, "zip");
+    assert.equal(res.xml, xmlText);
+  }
 });
