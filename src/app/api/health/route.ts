@@ -45,8 +45,8 @@ export async function GET(request: Request) {
         last_status: string;
         last_error_code: string | null;
         last_error_message: string | null;
-        last_duration_ms: number | null;
-        last_record_count: number;
+        last_duration_ms: string | number | null;
+        last_record_count: string | number;
       }>(`
         SELECT
           endpoint,
@@ -89,7 +89,7 @@ export async function GET(request: Request) {
         FROM tc_messages
       `),
       sql<{
-        cod: number | null;
+        cod: string | number | null;
         tfr_id: string;
         tgr_id: string;
         group_name: string | null;
@@ -109,7 +109,7 @@ export async function GET(request: Request) {
          ORDER BY COALESCE(mi.cod, 999) ASC, mi.tfr_id ASC`,
         [PHENIX_MAIN_GROUP_ID]
       ),
-      sql<{ acv_id: number; descricao: string }>(
+      sql<{ acv_id: string | number; descricao: string }>(
         "SELECT acv_id, descricao FROM tc_accessories_catalog ORDER BY acv_id ASC"
       ),
     ]);

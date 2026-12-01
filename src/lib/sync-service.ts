@@ -87,6 +87,17 @@ function chunkArray<T>(items: T[], size: number): T[][] {
   return chunks;
 }
 
+/**
+ * Safely serializes an integer for PostgreSQL BIGINT parameters as text so `pg`
+ * never attempts 32-bit int4 binding and out-of-range values never break a batch.
+ */
+function toSafeBigIntParam(value: number | null | undefined): string | null {
+  if (value === null || value === undefined || !Number.isSafeInteger(Math.trunc(value))) {
+    return null;
+  }
+  return String(Math.trunc(value));
+}
+
 export async function upsertActiveVehiclesBatch(items: ParsedTcVehicle[]): Promise<number> {
   const unique = dedupeByKey(items, (v) => v.veiId);
   for (const chunk of chunkArray(unique, DEFAULT_BATCH_SIZE)) {
@@ -98,7 +109,7 @@ export async function upsertActiveVehiclesBatch(items: ParsedTcVehicle[]): Promi
         `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},'ativo',NOW())`
       );
       params.push(
-        v.veiId,
+        toSafeBigIntParam(v.veiId),
         v.placa,
         v.chassi,
         v.eqp,
@@ -107,7 +118,7 @@ export async function upsertActiveVehiclesBatch(items: ParsedTcVehicle[]): Promi
         v.tCmd,
         v.motAtual,
         v.valEspelhamento,
-        v.vManut
+        toSafeBigIntParam(v.vManut) ?? "0"
       );
     }
     await sql(
@@ -142,7 +153,7 @@ export async function upsertPendingVehiclesBatch(items: ParsedPendingVehicle[]):
     for (const p of chunk) {
       const base = params.length;
       valuesSql.push(`($${base + 1},$${base + 2},$${base + 3},$${base + 4},'pendente',NOW())`);
-      params.push(p.veiId, p.placa, p.valEspelhamento, p.propNome);
+      params.push(toSafeBigIntParam(p.veiId), p.placa, p.valEspelhamento, p.propNome);
     }
     await sql(
       `INSERT INTO tc_vehicles (
@@ -182,7 +193,7 @@ export async function upsertAccessoryCatalogBatch(items: ParsedAccessoryCatalog[
     for (const a of chunk) {
       const base = params.length;
       valuesSql.push(`($${base + 1},$${base + 2},NOW())`);
-      params.push(a.acvId, a.descricao);
+      params.push(toSafeBigIntParam(a.acvId), a.descricao);
     }
     await sql(
       `INSERT INTO tc_accessories_catalog (acv_id, descricao, updated_at)
@@ -233,7 +244,7 @@ export async function upsertMacroGroupsBatch(items: ParsedMacroGroup[]): Promise
     for (const g of chunk) {
       const base = params.length;
       valuesSql.push(`($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},NOW())`);
-      params.push(g.tgrId, g.nm, g.dGrupo, g.tp, g.emb, g.tec);
+      params.push(toSafeBigIntParam(g.tgrId), g.nm, g.dGrupo, g.tp, g.emb, g.tec);
     }
     await sql(
       `INSERT INTO tc_macro_groups (tgr_id, nm, d_grupo, tp, emb, tec, updated_at)
@@ -261,7 +272,16 @@ export async function upsertMacroItemsBatch(items: ParsedMacroItem[]): Promise<n
       valuesSql.push(
         `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},NOW())`
       );
-      params.push(it.tfrId, it.tgrId, it.cod, it.nm, it.funcaoJornada, it.tp, it.dir, it.exc);
+      params.push(
+        toSafeBigIntParam(it.tfrId),
+        toSafeBigIntParam(it.tgrId),
+        toSafeBigIntParam(it.cod),
+        it.nm,
+        it.funcaoJornada,
+        it.tp,
+        it.dir,
+        it.exc
+      );
     }
     await sql(
       `INSERT INTO tc_macro_items (tfr_id, tgr_id, cod, nm, funcao_jornada, tp, dir, exc, updated_at)
@@ -318,26 +338,26 @@ export async function upsertMessagesBatch(items: ParsedTcMessage[]): Promise<num
         `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},$${base + 15},$${base + 16},$${base + 17},$${base + 18},$${base + 19},$${base + 20},$${base + 21},$${base + 22},$${base + 23},$${base + 24},$${base + 25}::jsonb)`
       );
       params.push(
-        m.mId,
-        m.veiId,
+        toSafeBigIntParam(m.mId),
+        toSafeBigIntParam(m.veiId),
         m.dtIso,
         m.dtIncIso,
-        m.tpMsg,
-        m.ori,
+        toSafeBigIntParam(m.tpMsg) ?? "2",
+        toSafeBigIntParam(m.ori),
         m.lat,
         m.lon,
         m.mun,
         m.uf,
         m.rod,
         m.rua,
-        m.vel,
-        m.evt4,
-        m.odm,
-        m.rpm,
+        toSafeBigIntParam(m.vel),
+        toSafeBigIntParam(m.evt4),
+        toSafeBigIntParam(m.odm),
+        toSafeBigIntParam(m.rpm),
         m.bat,
-        m.motId,
+        toSafeBigIntParam(m.motId),
         m.motNome,
-        m.tfrId,
+        toSafeBigIntParam(m.tfrId),
         m.dMac,
         m.evt54,
         m.evt59,
@@ -388,7 +408,7 @@ function canRunEndpoint(state: SyncStateRow | null, nowMs: number): { ok: true }
   return { ok: true };
 }
 
-async function recordEndpointSuccess(
+export async function recordEndpointSuccess(
   endpoint: string,
   intervalMs: number,
   durationMs: number,
@@ -404,9 +424,9 @@ async function recordEndpointSuccess(
        last_status, last_error_code, last_error_message, last_duration_ms,
        last_record_count, meta_json, updated_at
      )
-     VALUES ($1, COALESCE($2, 1), $3, $4, NULL, 'ok', NULL, NULL, $5, $6, COALESCE($7::jsonb, '{}'::jsonb), NOW())
+     VALUES ($1, COALESCE($2::bigint, 1::bigint), $3, $4, NULL, 'ok', NULL, NULL, $5::bigint, $6::bigint, COALESCE($7::jsonb, '{}'::jsonb), NOW())
      ON CONFLICT (endpoint) DO UPDATE SET
-       ultimo_mid = COALESCE($2, tc_sync_state.ultimo_mid),
+       ultimo_mid = COALESCE($2::bigint, tc_sync_state.ultimo_mid),
        last_sync_at = EXCLUDED.last_sync_at,
        next_allowed_at = EXCLUDED.next_allowed_at,
        cooldown_until = NULL,
@@ -419,11 +439,11 @@ async function recordEndpointSuccess(
        updated_at = NOW()`,
     [
       endpoint,
-      ultimoMid ?? null,
+      toSafeBigIntParam(ultimoMid),
       now.toISOString(),
       nextAllowed.toISOString(),
-      durationMs,
-      recordCount,
+      toSafeBigIntParam(durationMs) ?? "0",
+      toSafeBigIntParam(recordCount) ?? "0",
       metaJson ? JSON.stringify(metaJson) : null,
     ]
   );
@@ -593,7 +613,15 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
       await tryEndpoint(
         "RequestMensagemCB",
         async (state) => {
-          const lastMid = Number(state?.ultimo_mid ?? "1") || 1;
+          const stateMid = Number(state?.ultimo_mid ?? "1") || 1;
+          let lastMid = stateMid;
+          if (lastMid <= 1) {
+            const maxRow = await sql<{ max_mid: string | null }>(
+              "SELECT MAX(m_id)::text AS max_mid FROM tc_messages"
+            );
+            const existingMax = Number(maxRow[0]?.max_mid ?? "1") || 1;
+            if (existingMax > lastMid) lastMid = existingMax;
+          }
           const { items, maxMid, durationMs } = await fetchMessagesCB(lastMid);
 
           messagesInserted = await upsertMessagesBatch(items);

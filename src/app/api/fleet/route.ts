@@ -24,15 +24,15 @@ interface FleetRowDb {
   t_mac: boolean;
   mot_atual: string | null;
   val_espelhamento: string | null;
-  v_manut: number;
+  v_manut: string | number;
   ativo_vc_tgr_id: string | null;
   grupo_macro_nome: string | null;
   fms_ativo: boolean;
   last_dt: string | null;
-  last_vel: number | null;
-  last_evt4: number | null;
+  last_vel: string | number | null;
+  last_evt4: string | number | null;
   last_odm: string | null;
-  last_rpm: number | null;
+  last_rpm: string | number | null;
   last_bat: number | null;
   last_lat: number | null;
   last_lon: number | null;
@@ -40,7 +40,7 @@ interface FleetRowDb {
   last_uf: string | null;
   last_rod: string | null;
   last_rua: string | null;
-  last_ori: number | null;
+  last_ori: string | number | null;
   last_msg_mot: string | null;
   last_macro_dt: string | null;
   last_macro_tfr_id: string | null;
@@ -149,12 +149,15 @@ export async function GET(request: Request) {
           : Number.POSITIVE_INFINITY;
       const communicating2h = ageMs <= twoHoursMs;
 
+      const lastEvt4 = r.last_evt4 !== null ? Number(r.last_evt4) : null;
+      const lastVel = r.last_vel !== null ? Number(r.last_vel) : null;
+
       let status: VehicleLiveStatus = "sem_sinal";
-      if (communicating2h && r.last_evt4 !== null) {
-        if (r.last_evt4 === 1 && (r.last_vel ?? 0) > 0) {
+      if (communicating2h && lastEvt4 !== null && Number.isFinite(lastEvt4)) {
+        if (lastEvt4 === 1 && (lastVel ?? 0) > 0) {
           status = "em_movimento";
           kpis.moving++;
-        } else if (r.last_evt4 === 1 && (r.last_vel ?? 0) === 0) {
+        } else if (lastEvt4 === 1 && (lastVel ?? 0) === 0) {
           status = "motor_ligado_parado";
           kpis.idleEngineOn++;
         } else {

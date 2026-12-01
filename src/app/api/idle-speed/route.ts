@@ -18,9 +18,9 @@ interface MsgDbRow {
   placa: string;
   mot_atual: string | null;
   dt: string;
-  tp_msg: number;
-  vel: number | null;
-  evt4: number | null;
+  tp_msg: string | number;
+  vel: string | number | null;
+  evt4: string | number | null;
   odm: string | null;
   evt54: boolean;
   mot_nome: string | null;

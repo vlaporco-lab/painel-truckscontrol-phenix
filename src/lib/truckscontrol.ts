@@ -330,7 +330,7 @@ export function parseTcInt(value: unknown): number | null {
   const s = String(value).trim();
   if (!s) return null;
   const num = Number.parseInt(s, 10);
-  return Number.isFinite(num) ? num : null;
+  return Number.isSafeInteger(num) ? num : null;
 }
 
 export function parseTcBool(value: unknown): boolean {

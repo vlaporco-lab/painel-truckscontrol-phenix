@@ -22,7 +22,7 @@ interface MacroDbRow {
   vei_id: string;
   placa: string;
   dt: string;
-  tp_msg: number;
+  tp_msg: string | number;
   tfr_id: string | null;
   macro_nm: string | null;
   mot_id: string | null;
@@ -99,7 +99,8 @@ export async function GET(request: Request) {
     ]);
 
     const feed: MacroFeedItem[] = macroRows.map((r) => {
-      const isDriverSwap = r.tp_msg !== 3 && Boolean(r.evt59);
+      const tpMsg = Number(r.tp_msg);
+      const isDriverSwap = tpMsg !== 3 && Boolean(r.evt59);
       const decoded = r.d_mac ? decodeDMac(r.d_mac) : null;
       const tfrId = r.tfr_id ? Number(r.tfr_id) : null;
       const macroName = isDriverSwap

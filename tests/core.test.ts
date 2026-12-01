@@ -17,6 +17,7 @@ import { sql, withTrySyncLock } from "../src/lib/db.ts";
 import {
   getCriticalSyncWarning,
   recordEndpointError,
+  recordEndpointSuccess,
   updateEmbeddedMacroGroupsBatch,
   updateVehicleAccessoriesBatch,
   upsertActiveVehiclesBatch,
@@ -286,6 +287,66 @@ test("Upserts em lote (veículos, mensagens, acessórios, macros) e lease lock n
   );
   const warning = await getCriticalSyncWarning();
   assert.ok(warning && warning.includes("código 7"));
+});
+
+test("BIGINT 12 dígitos (190670994830): inserção em tc_messages e atualização de tc_sync_state.ultimo_mid", async () => {
+  const bigMid = 190670994830;
+  const inserted = await upsertMessagesBatch([
+    {
+      mId: bigMid,
+      veiId: 900001,
+      dtIso: "2026-12-01T11:45:00-03:00",
+      dtIncIso: "2026-12-01T11:45:05-03:00",
+      tpMsg: 2,
+      ori: 1,
+      lat: -23.55,
+      lon: -46.63,
+      mun: "SAO PAULO",
+      uf: "SP",
+      rod: "BR-116",
+      rua: "RODOVIA",
+      vel: 72,
+      evt4: 1,
+      odm: 3123456789,
+      rpm: 1500,
+      bat: 24.4,
+      motId: 5000000123,
+      motNome: "M*** B***",
+      tfrId: 1533260,
+      dMac: null,
+      evt54: false,
+      evt59: false,
+      mLog: false,
+      evtJson: {},
+    },
+  ]);
+  assert.equal(inserted, 1);
+
+  await recordEndpointSuccess("RequestMensagemCB", 45_000, 1250, 7603, bigMid);
+
+  const [stateRow] = await sql<{ ultimo_mid: string; last_record_count: string; last_status: string }>(
+    `SELECT ultimo_mid::text, last_record_count::text, last_status
+     FROM tc_sync_state WHERE endpoint = 'RequestMensagemCB'`
+  );
+  assert.equal(stateRow?.ultimo_mid, "190670994830");
+  assert.equal(Number(stateRow?.ultimo_mid), 190670994830);
+  assert.equal(Number(stateRow?.last_record_count), 7603);
+  assert.equal(stateRow?.last_status, "ok");
+
+  // Updating another endpoint without ultimoMid must default cleanly to 1
+  await recordEndpointSuccess("RequestDataHoraServidor", 60_000, 420, 1);
+  const [timeState] = await sql<{ ultimo_mid: string }>(
+    `SELECT ultimo_mid::text FROM tc_sync_state WHERE endpoint = 'RequestDataHoraServidor'`
+  );
+  assert.equal(timeState?.ultimo_mid, "1");
+
+  const [msgRow] = await sql<{ m_id: string; odm: string; mot_id: string }>(
+    `SELECT m_id::text, odm::text, mot_id::text FROM tc_messages WHERE m_id = $1::bigint`,
+    [String(bigMid)]
+  );
+  assert.equal(msgRow?.m_id, "190670994830");
+  assert.equal(msgRow?.odm, "3123456789");
+  assert.equal(msgRow?.mot_id, "5000000123");
 });
 
 test("extractXmlFromBuffer: ZIP .NET SharpZipLib (ZIP64 0xFFFFFFFF sem locator), Data Descriptor, ZIP64 EOCD e STORED", () => {
