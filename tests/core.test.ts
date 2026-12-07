@@ -20,6 +20,17 @@ import {
   validateQueryDateRange,
 } from "../src/lib/date-brt.ts";
 import {
+  HISTORY_MAX_EXPORT_ROWS,
+  MAX_HISTORY_RANGE_DAYS,
+  historyCsvHeader,
+  historyRowToCsv,
+  mapHistoryRow,
+  parseHistoryFilters,
+  parsePageParams,
+  type HistoryDbRow,
+} from "../src/lib/history.ts";
+import { getMessageRetentionDays } from "../src/lib/sync-service.ts";
+import {
   checkGlobalLoginLockout,
   clearGlobalLoginFailures,
   createSessionToken,
@@ -680,6 +691,130 @@ test("Segurança 4: limite máximo de 31 dias e teto de 50.000 linhas com trunca
   const overCap = applyRowLimit([1, 2, 3, 4], 3);
   assert.equal(overCap.truncated, true);
   assert.deepEqual(overCap.items, [1, 2, 3]);
+});
+
+test("Histórico: filtros, limite 31 dias, paginação e CSV sem truncar silenciosamente", () => {
+  assert.equal(MAX_HISTORY_RANGE_DAYS, 31);
+  assert.equal(HISTORY_MAX_EXPORT_ROWS, 100_000);
+  assert.equal(getMessageRetentionDays(), 180);
+
+  const prevRetention = process.env.MESSAGE_RETENTION_DAYS;
+  try {
+    process.env.MESSAGE_RETENTION_DAYS = "90";
+    assert.equal(getMessageRetentionDays(), 90);
+    process.env.MESSAGE_RETENTION_DAYS = "10";
+    assert.equal(getMessageRetentionDays(), 30); // floor
+    process.env.MESSAGE_RETENTION_DAYS = "9999";
+    assert.equal(getMessageRetentionDays(), 730); // cap
+  } finally {
+    if (prevRetention === undefined) delete process.env.MESSAGE_RETENTION_DAYS;
+    else process.env.MESSAGE_RETENTION_DAYS = prevRetention;
+  }
+
+  const missingFilter = parseHistoryFilters(
+    new URLSearchParams({
+      start: "2026-12-01T00:00:00-03:00",
+      end: "2026-12-01T23:59:59-03:00",
+    })
+  );
+  assert.equal(missingFilter.ok, false);
+
+  const tooWide = parseHistoryFilters(
+    new URLSearchParams({
+      start: "2026-10-01T00:00:00-03:00",
+      end: "2026-12-01T00:00:00-03:00",
+      plates: "PHX1A01",
+    })
+  );
+  assert.equal(tooWide.ok, false);
+
+  const ok = parseHistoryFilters(
+    new URLSearchParams({
+      start: "2026-12-01T00:00:00-03:00",
+      end: "2026-12-07T12:00:00-03:00",
+      plates: "PHX1A01 + XYZ9K88\nPHX2B14",
+      driver: "CARLOS",
+    })
+  );
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.deepEqual(ok.filters.plates, ["PHX1A01", "PHX2B14"]);
+    assert.equal(ok.filters.driverName, "CARLOS");
+  }
+
+  const page = parsePageParams(new URLSearchParams({ limit: "999", cursor: "2026-12-01T10:00:00.000Z|190670994830" }));
+  assert.equal(page.limit, 500);
+  assert.equal(page.cursorMid, "190670994830");
+
+  const dbRow: HistoryDbRow = {
+    m_id: "190670994830",
+    vei_id: "86196",
+    placa: "PHX1A01",
+    dt: "2026-12-01T11:00:00-03:00",
+    dt_inc: "2026-12-01T11:00:05-03:00",
+    tp_msg: 3,
+    ori: 1,
+    lat: "-23,5",
+    lon: "-46,6",
+    mun: "SAO PAULO",
+    uf: "SP",
+    rod: "BR-116",
+    rua: null,
+    vel: null,
+    evt4: null,
+    odm: "10010",
+    rpm: null,
+    bat: "24.2",
+    mot_id: "123",
+    mot_nome: "CARLOS EDUARDO",
+    tfr_id: "1533260",
+    d_mac: "INICIO DE VIAGEM\n KM:385815",
+    evt54: false,
+    evt59: false,
+    m_log: false,
+    evt_json: { evt12: true },
+    macro_nm: "INICIO DE VIAGEM",
+    group_nm: "PHENIX 2025 2.0",
+  };
+  // lat/lon in DB are doubles; simulate numeric strings
+  dbRow.lat = -23.5;
+  dbRow.lon = -46.6;
+  const mapped = mapHistoryRow(dbRow);
+  assert.equal(mapped.macroName, "INICIO DE VIAGEM");
+  assert.equal(mapped.kmDigitado, "385815");
+  assert.ok(mapped.mapUrl && mapped.mapUrl.includes("openstreetmap.org"));
+
+  const header = historyCsvHeader();
+  assert.ok(header.includes("Placa"));
+  assert.ok(header.includes("dMac"));
+  const csvLine = historyRowToCsv(mapped, (n) => n);
+  assert.ok(csvLine.includes("PHX1A01"));
+  assert.ok(csvLine.includes("385815"));
+});
+
+test("Histórico: consulta paginada no banco por placa sem truncar a página silenciosamente", async () => {
+  const { countHistoryMessages, fetchHistoryPage } = await import("../src/lib/history.ts");
+  const filters = {
+    startDate: new Date("2026-12-01T00:00:00-03:00"),
+    endDate: new Date("2026-12-01T23:59:59-03:00"),
+    plates: ["PHX9A01"],
+    driverName: null,
+    motId: null,
+  };
+  const count = await countHistoryMessages(filters);
+  assert.equal(count.ok, true);
+  if (!count.ok) return;
+  assert.ok(count.total > 0);
+
+  const page1 = await fetchHistoryPage(filters, 50, null, null);
+  assert.equal(page1.ok, true);
+  if (!page1.ok) return;
+  assert.ok(page1.rows.length > 0);
+  assert.ok(page1.rows.length <= 50);
+  if (count.total > 50) {
+    assert.equal(page1.pageTruncated, true);
+    assert.ok(page1.nextCursor);
+  }
 });
 
 test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", () => {

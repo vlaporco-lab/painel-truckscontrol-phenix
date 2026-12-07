@@ -14,7 +14,7 @@ import {
   Server,
   ShieldCheck,
 } from "lucide-react";
-import { formatBrtDisplayWithSeconds, formatNumBr } from "@/lib/date-brt";
+import { formatBrtDisplay, formatBrtDisplayWithSeconds, formatNumBr } from "@/lib/date-brt";
 import type { DataMode, HealthCatalogsResponse } from "@/lib/types";
 
 interface HealthCatalogsTabProps {
@@ -213,7 +213,7 @@ export function HealthCatalogsTab({
           </div>
         )}
 
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <MiniStat
             label="Fleet Gate"
             value={data?.fleetGateOpen ? "Liberado" : "Bloqueado"}
@@ -244,21 +244,30 @@ export function HealthCatalogsTab({
             icon={<Database className="h-4 w-4 text-slate-700" />}
           />
           <MiniStat
+            label="Histórico desde"
+            value={
+              data?.oldestMessageIso
+                ? formatBrtDisplay(data.oldestMessageIso).slice(0, 10)
+                : "—"
+            }
+            sub={
+              data?.newestMessageIso
+                ? `até ${formatBrtDisplay(data.newestMessageIso)}`
+                : "Sem mensagens armazenadas"
+            }
+            icon={<Clock className="h-4 w-4 text-emerald-700" />}
+          />
+          <MiniStat
+            label="Retenção posições"
+            value={data ? `${data.messageRetentionDays}d` : "—"}
+            sub="tp_msg=2 (MESSAGE_RETENTION_DAYS)"
+            icon={<Database className="h-4 w-4 text-slate-500" />}
+          />
+          <MiniStat
             label="Espelhamento"
             value={data ? `${data.activeVehiclesCount} / ${data.totalMirroredCount}` : "—"}
             sub={data ? `${data.pendingVehiclesCount} pendente(s) de aceite` : "—"}
             icon={<Activity className="h-4 w-4 text-amber-600" />}
-          />
-          <MiniStat
-            label="Relógio BRT"
-            value={
-              data
-                ? formatBrtDisplayWithSeconds(data.serverTimeBrtIso).slice(11, 19)
-                : "—"
-            }
-            sub="Brasília (UTC-3)"
-            icon={<Clock className="h-4 w-4 text-slate-500" />}
-            mono
           />
         </div>
       </section>
