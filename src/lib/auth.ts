@@ -1,17 +1,25 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { sql } from "./db";
+import { sql, withTransaction, type SqlExecutor } from "./db";
 
 export const SESSION_COOKIE_NAME = "phenix_tc_session";
 export const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60; // 12 hours
 
+/** @deprecated Kept as alias for tests; lockout is per-client, not panel-wide. */
 export const GLOBAL_AUTH_LOCKOUT_SCOPE = "panel_password_global";
-export const MAX_GLOBAL_LOGIN_FAILURES = 5;
+export const MAX_LOGIN_FAILURES = 5;
+/** @deprecated Use MAX_LOGIN_FAILURES */
+export const MAX_GLOBAL_LOGIN_FAILURES = MAX_LOGIN_FAILURES;
 export const LOGIN_WINDOW_SECONDS = 15 * 60; // 15 minutes
 export const LOGIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
 const BASE_LOGIN_FAILURE_DELAY_MS = 350;
 const SIGNING_KEY_SALT = "phenix-tc-session-kdf-v2";
+
+export type LoginAttemptOutcome =
+  | { status: "allowed" }
+  | { status: "locked"; retryAfterSec: number; failedCount: number }
+  | { status: "rejected"; failedCount: number; locked: boolean; retryAfterSec: number };
 
 export interface SessionPayload {
   jti: string;
@@ -260,11 +268,33 @@ export function verifyCsrfHeaders(request: Request): { ok: true } | { ok: false;
 }
 
 /**
- * Checks global PostgreSQL-persisted login lockout (shared across all serverless instances).
- * Does NOT trust client-supplied IP headers. Throws if the DB is unavailable (fail-closed).
+ * Best-effort per-client lockout key from reverse-proxy headers (hashed; never stored raw).
+ * Spoofable headers cannot lock the whole panel — only that client bucket.
  */
-export async function checkGlobalLoginLockout(
-  scopeKey: string = GLOBAL_AUTH_LOCKOUT_SCOPE
+export function getLoginClientScopeKey(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
+  const realIp = request.headers.get("x-real-ip")?.trim() ?? "";
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim() ?? "";
+  const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ?? "";
+  const raw = forwarded || realIp || cfIp || vercelIp || "unknown";
+  const digest = sha256Buffer(`login-client-v1:${raw}`).toString("hex").slice(0, 32);
+  return `client:${digest}`;
+}
+
+function lockedRetryAfterSec(lockedUntil: string | null | undefined): number | null {
+  if (!lockedUntil) return null;
+  const lockedMs = new Date(lockedUntil).getTime();
+  const nowMs = Date.now();
+  if (!Number.isFinite(lockedMs) || lockedMs <= nowMs) return null;
+  return Math.max(1, Math.ceil((lockedMs - nowMs) / 1000));
+}
+
+/**
+ * Cheap read-only peek: if this client is already locked, return 429 without writing.
+ * Fail-closed if the DB is unavailable.
+ */
+export async function peekClientLoginLockout(
+  scopeKey: string
 ): Promise<{ allowed: true } | { allowed: false; retryAfterSec: number }> {
   const rows = await sql<{ locked_until: string | null }>(
     `SELECT locked_until::text
@@ -273,89 +303,142 @@ export async function checkGlobalLoginLockout(
      LIMIT 1`,
     [scopeKey]
   );
-
-  const lockedUntil = rows[0]?.locked_until;
-  if (lockedUntil) {
-    const lockedMs = new Date(lockedUntil).getTime();
-    const nowMs = Date.now();
-    if (Number.isFinite(lockedMs) && lockedMs > nowMs) {
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(1, Math.ceil((lockedMs - nowMs) / 1000)),
-      };
-    }
+  const retryAfterSec = lockedRetryAfterSec(rows[0]?.locked_until);
+  if (retryAfterSec !== null) {
+    return { allowed: false, retryAfterSec };
   }
-
   return { allowed: true };
 }
 
-/**
- * Atomically records a failed login attempt in PostgreSQL under the global scope.
- * After MAX_GLOBAL_LOGIN_FAILURES within LOGIN_WINDOW_SECONDS, locks out for LOGIN_LOCKOUT_SECONDS.
- */
-export async function recordGlobalLoginFailure(
-  scopeKey: string = GLOBAL_AUTH_LOCKOUT_SCOPE
-): Promise<{ failedCount: number; locked: boolean; retryAfterSec: number }> {
-  const rows = await sql<{ failed_count: string; locked_until: string | null }>(
-    `INSERT INTO tc_auth_lockout (scope_key, failed_count, window_started_at, locked_until, updated_at)
-     VALUES (
-       $1,
-       1,
-       NOW(),
-       CASE WHEN 1 >= $2::bigint THEN NOW() + ($4::int * INTERVAL '1 second') ELSE NULL END,
-       NOW()
-     )
-     ON CONFLICT (scope_key) DO UPDATE SET
-       failed_count = CASE
-         WHEN tc_auth_lockout.window_started_at < NOW() - ($3::int * INTERVAL '1 second')
-              AND (tc_auth_lockout.locked_until IS NULL OR tc_auth_lockout.locked_until < NOW())
-           THEN 1
-         ELSE tc_auth_lockout.failed_count + 1
-       END,
-       window_started_at = CASE
-         WHEN tc_auth_lockout.window_started_at < NOW() - ($3::int * INTERVAL '1 second')
-              AND (tc_auth_lockout.locked_until IS NULL OR tc_auth_lockout.locked_until < NOW())
-           THEN NOW()
-         ELSE tc_auth_lockout.window_started_at
-       END,
-       locked_until = CASE
-         WHEN (
-           CASE
-             WHEN tc_auth_lockout.window_started_at < NOW() - ($3::int * INTERVAL '1 second')
-                  AND (tc_auth_lockout.locked_until IS NULL OR tc_auth_lockout.locked_until < NOW())
-               THEN 1
-             ELSE tc_auth_lockout.failed_count + 1
-           END
-         ) >= $2::bigint
-           THEN NOW() + ($4::int * INTERVAL '1 second')
-         ELSE NULL
-       END,
-       updated_at = NOW()
-     RETURNING failed_count::text, locked_until::text`,
-    [scopeKey, String(MAX_GLOBAL_LOGIN_FAILURES), LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS]
-  );
-
-  const failedCount = Number(rows[0]?.failed_count ?? "1");
-  const lockedUntil = rows[0]?.locked_until;
-  if (lockedUntil) {
-    const lockedMs = new Date(lockedUntil).getTime();
-    const nowMs = Date.now();
-    if (Number.isFinite(lockedMs) && lockedMs > nowMs) {
-      return {
-        failedCount,
-        locked: true,
-        retryAfterSec: Math.max(1, Math.ceil((lockedMs - nowMs) / 1000)),
-      };
-    }
-  }
-
-  return { failedCount, locked: false, retryAfterSec: 0 };
+/** @deprecated Prefer peekClientLoginLockout / runAtomicLoginAttempt */
+export async function checkGlobalLoginLockout(
+  scopeKey: string
+): Promise<{ allowed: true } | { allowed: false; retryAfterSec: number }> {
+  return peekClientLoginLockout(scopeKey);
 }
 
-export async function clearGlobalLoginFailures(
-  scopeKey: string = GLOBAL_AUTH_LOCKOUT_SCOPE
-): Promise<void> {
+async function ensureLockoutRow(tx: SqlExecutor, scopeKey: string): Promise<void> {
+  await tx(
+    `INSERT INTO tc_auth_lockout (scope_key, failed_count, window_started_at, locked_until, updated_at)
+     VALUES ($1, 0, NOW(), NULL, NOW())
+     ON CONFLICT (scope_key) DO NOTHING`,
+    [scopeKey]
+  );
+}
+
+async function readLockoutForUpdate(
+  tx: SqlExecutor,
+  scopeKey: string
+): Promise<{ failedCount: number; lockedUntil: string | null }> {
+  const rows = await tx<{ failed_count: string; locked_until: string | null }>(
+    `SELECT failed_count::text, locked_until::text
+     FROM tc_auth_lockout
+     WHERE scope_key = $1
+     FOR UPDATE`,
+    [scopeKey]
+  );
+  return {
+    failedCount: Number(rows[0]?.failed_count ?? "0"),
+    lockedUntil: rows[0]?.locked_until ?? null,
+  };
+}
+
+/**
+ * Atomically evaluates one login attempt under a per-client row lock (FOR UPDATE).
+ * Password verification runs inside the same transaction so concurrent attempts cannot
+ * bypass the failure budget (no check-then-act race across requests).
+ */
+export async function runAtomicLoginAttempt(
+  scopeKey: string,
+  passwordOk: boolean
+): Promise<LoginAttemptOutcome> {
+  return withTransaction(async (tx) => {
+    await ensureLockoutRow(tx, scopeKey);
+    const state = await readLockoutForUpdate(tx, scopeKey);
+    const alreadyLocked = lockedRetryAfterSec(state.lockedUntil);
+    if (alreadyLocked !== null) {
+      return {
+        status: "locked" as const,
+        retryAfterSec: alreadyLocked,
+        failedCount: state.failedCount,
+      };
+    }
+
+    if (passwordOk) {
+      await tx("DELETE FROM tc_auth_lockout WHERE scope_key = $1", [scopeKey]);
+      return { status: "allowed" as const };
+    }
+
+    const rows = await tx<{ failed_count: string; locked_until: string | null }>(
+      `UPDATE tc_auth_lockout
+       SET
+         failed_count = CASE
+           WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second')
+             THEN 1
+           ELSE failed_count + 1
+         END,
+         window_started_at = CASE
+           WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second')
+             THEN NOW()
+           ELSE window_started_at
+         END,
+         locked_until = CASE
+           WHEN (
+             CASE
+               WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second')
+                 THEN 1
+               ELSE failed_count + 1
+             END
+           ) >= $3::bigint
+             THEN NOW() + ($4::int * INTERVAL '1 second')
+           ELSE NULL
+         END,
+         updated_at = NOW()
+       WHERE scope_key = $1
+       RETURNING failed_count::text, locked_until::text`,
+      [scopeKey, LOGIN_WINDOW_SECONDS, String(MAX_LOGIN_FAILURES), LOGIN_LOCKOUT_SECONDS]
+    );
+
+    const failedCount = Number(rows[0]?.failed_count ?? "1");
+    const retryAfterSec = lockedRetryAfterSec(rows[0]?.locked_until) ?? 0;
+    return {
+      status: "rejected" as const,
+      failedCount,
+      locked: retryAfterSec > 0,
+      retryAfterSec,
+    };
+  });
+}
+
+/** @deprecated Prefer runAtomicLoginAttempt */
+export async function recordGlobalLoginFailure(
+  scopeKey: string
+): Promise<{ failedCount: number; locked: boolean; retryAfterSec: number }> {
+  const outcome = await runAtomicLoginAttempt(scopeKey, false);
+  if (outcome.status === "locked") {
+    return {
+      failedCount: outcome.failedCount,
+      locked: true,
+      retryAfterSec: outcome.retryAfterSec,
+    };
+  }
+  if (outcome.status === "rejected") {
+    return {
+      failedCount: outcome.failedCount,
+      locked: outcome.locked,
+      retryAfterSec: outcome.retryAfterSec,
+    };
+  }
+  return { failedCount: 0, locked: false, retryAfterSec: 0 };
+}
+
+export async function clearClientLoginFailures(scopeKey: string): Promise<void> {
   await sql("DELETE FROM tc_auth_lockout WHERE scope_key = $1", [scopeKey]);
+}
+
+/** @deprecated Prefer clearClientLoginFailures */
+export async function clearGlobalLoginFailures(scopeKey: string): Promise<void> {
+  await clearClientLoginFailures(scopeKey);
 }
 
 export async function applyFailureDelay(failedCount = 1): Promise<void> {

@@ -65,6 +65,57 @@ export async function sql<T = Record<string, unknown>>(
   return res.rows;
 }
 
+export type SqlExecutor = <T = Record<string, unknown>>(
+  text: string,
+  params?: unknown[]
+) => Promise<T[]>;
+
+/**
+ * Runs work inside a single DB transaction on one connection (pool client or PGlite).
+ * Required for row locks (FOR UPDATE) that must survive across multiple statements.
+ */
+export async function withTransaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+  if (isUsingPostgres()) {
+    const client = await getPool().connect();
+    try {
+      await client.query("BEGIN");
+      const tx: SqlExecutor = async <R = Record<string, unknown>>(
+        text: string,
+        params: unknown[] = []
+      ) => {
+        const res = await client.query(text, params);
+        return res.rows as R[];
+      };
+      const value = await fn(tx);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  const db = await getPglite();
+  await db.exec("BEGIN");
+  try {
+    const tx: SqlExecutor = async <R = Record<string, unknown>>(
+      text: string,
+      params: unknown[] = []
+    ) => {
+      const res = await db.query<R>(text, params);
+      return res.rows;
+    };
+    const value = await fn(tx);
+    await db.exec("COMMIT");
+    return value;
+  } catch (error) {
+    await db.exec("ROLLBACK").catch(() => {});
+    throw error;
+  }
+}
+
 /**
  * Executes a callback under a pooler-safe atomic lease lock stored in `tc_sync_state`.
  * Unlike session-level `pg_try_advisory_lock`, a lease row with TTL is safe through

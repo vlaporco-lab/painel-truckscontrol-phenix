@@ -1,12 +1,12 @@
 import {
   applyFailureDelay,
-  checkGlobalLoginLockout,
-  clearGlobalLoginFailures,
   createSessionToken,
+  getLoginClientScopeKey,
   isHttpsRequest,
   isPasswordConfigured,
   jsonNoStore,
-  recordGlobalLoginFailure,
+  peekClientLoginLockout,
+  runAtomicLoginAttempt,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_SECONDS,
   verifyCorporatePassword,
@@ -31,10 +31,12 @@ export async function POST(request: Request) {
     );
   }
 
-  // Global PostgreSQL-persisted lockout (fail-closed if DB is unavailable; never trusts IP headers)
-  let limit: { allowed: true } | { allowed: false; retryAfterSec: number };
+  const scopeKey = getLoginClientScopeKey(request);
+
+  // Cheap read-only peek: already-locked clients exit without a write (pool-friendly).
+  let peek: { allowed: true } | { allowed: false; retryAfterSec: number };
   try {
-    limit = await checkGlobalLoginLockout();
+    peek = await peekClientLoginLockout(scopeKey);
   } catch {
     return jsonNoStore(
       { error: "Serviço de autenticação temporariamente indisponível. Tente novamente em instantes." },
@@ -42,16 +44,16 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!limit.allowed) {
+  if (!peek.allowed) {
     const res = jsonNoStore(
       {
         error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
-          limit.retryAfterSec / 60
+          peek.retryAfterSec / 60
         )} minuto(s).`,
       },
       { status: 429 }
     );
-    res.headers.set("Retry-After", String(limit.retryAfterSec));
+    res.headers.set("Retry-After", String(peek.retryAfterSec));
     return res;
   }
 
@@ -65,42 +67,47 @@ export async function POST(request: Request) {
     return jsonNoStore({ error: "Corpo da requisição inválido." }, { status: 400 });
   }
 
-  if (!password || !verifyCorporatePassword(password)) {
-    let failureState = { failedCount: 1, locked: false, retryAfterSec: 0 };
-    try {
-      failureState = await recordGlobalLoginFailure();
-    } catch {
-      return jsonNoStore(
-        { error: "Serviço de autenticação temporariamente indisponível. Tente novamente em instantes." },
-        { status: 503 }
-      );
-    }
+  const passwordOk = Boolean(password) && verifyCorporatePassword(password);
 
-    await applyFailureDelay(failureState.failedCount);
-
-    if (failureState.locked) {
-      const res = jsonNoStore(
-        {
-          error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
-            failureState.retryAfterSec / 60
-          )} minuto(s).`,
-        },
-        { status: 429 }
-      );
-      res.headers.set("Retry-After", String(failureState.retryAfterSec));
-      return res;
-    }
-
-    return jsonNoStore({ error: "Senha corporativa incorreta." }, { status: 401 });
-  }
-
+  let outcome;
   try {
-    await clearGlobalLoginFailures();
+    // Atomic FOR UPDATE: verify + record/clear happen under one row lock (no check-then-act race).
+    outcome = await runAtomicLoginAttempt(scopeKey, passwordOk);
   } catch {
     return jsonNoStore(
       { error: "Serviço de autenticação temporariamente indisponível. Tente novamente em instantes." },
       { status: 503 }
     );
+  }
+
+  if (outcome.status === "locked") {
+    const res = jsonNoStore(
+      {
+        error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
+          outcome.retryAfterSec / 60
+        )} minuto(s).`,
+      },
+      { status: 429 }
+    );
+    res.headers.set("Retry-After", String(outcome.retryAfterSec));
+    return res;
+  }
+
+  if (outcome.status === "rejected") {
+    await applyFailureDelay(outcome.failedCount);
+    if (outcome.locked) {
+      const res = jsonNoStore(
+        {
+          error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
+            outcome.retryAfterSec / 60
+          )} minuto(s).`,
+        },
+        { status: 429 }
+      );
+      res.headers.set("Retry-After", String(outcome.retryAfterSec));
+      return res;
+    }
+    return jsonNoStore({ error: "Senha corporativa incorreta." }, { status: 401 });
   }
 
   const { token, exp } = createSessionToken();
