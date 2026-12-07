@@ -31,17 +31,19 @@ import {
 } from "../src/lib/history.ts";
 import { getMessageRetentionDays } from "../src/lib/sync-service.ts";
 import {
-  checkGlobalLoginLockout,
-  clearGlobalLoginFailures,
+  clearClientLoginFailures,
   createSessionToken,
-  MAX_GLOBAL_LOGIN_FAILURES,
+  getLoginClientScopeKey,
+  MAX_LOGIN_FAILURES,
   parseAndVerifySignature,
-  recordGlobalLoginFailure,
+  peekClientLoginLockout,
   revokeSessionToken,
+  runAtomicLoginAttempt,
   verifyCronBearer,
   verifyCsrfHeaders,
   verifySessionToken,
 } from "../src/lib/auth.ts";
+import crypto from "node:crypto";
 import { sql, withTrySyncLock } from "../src/lib/db.ts";
 import {
   getCriticalSyncWarning,
@@ -583,43 +585,64 @@ test("extractXmlFromBuffer: ZIP .NET SharpZipLib (ZIP64 0xFFFFFFFF sem locator),
   }
 });
 
-test("Segurança 1: lockout global persistido no banco independente de IP headers", async () => {
-  const testScope = "test_global_lockout_scope";
-  await clearGlobalLoginFailures(testScope);
+test("Segurança 1: lockout atômico por cliente (não trava o painel inteiro)", async () => {
+  const clientA = `client:test-a-${crypto.randomBytes(8).toString("hex")}`;
+  const clientB = `client:test-b-${crypto.randomBytes(8).toString("hex")}`;
+  await clearClientLoginFailures(clientA);
+  await clearClientLoginFailures(clientB);
 
-  const initial = await checkGlobalLoginLockout(testScope);
+  const initial = await peekClientLoginLockout(clientA);
   assert.equal(initial.allowed, true);
 
-  for (let i = 1; i < MAX_GLOBAL_LOGIN_FAILURES; i++) {
-    const res = await recordGlobalLoginFailure(testScope);
-    assert.equal(res.failedCount, i);
-    assert.equal(res.locked, false);
-    const check = await checkGlobalLoginLockout(testScope);
-    assert.equal(check.allowed, true);
+  for (let i = 1; i < MAX_LOGIN_FAILURES; i++) {
+    const res = await runAtomicLoginAttempt(clientA, false);
+    assert.equal(res.status, "rejected");
+    if (res.status === "rejected") {
+      assert.equal(res.failedCount, i);
+      assert.equal(res.locked, false);
+    }
   }
 
-  // 5th consecutive failure triggers persistent global lockout
-  const tripped = await recordGlobalLoginFailure(testScope);
-  assert.equal(tripped.failedCount, MAX_GLOBAL_LOGIN_FAILURES);
-  assert.equal(tripped.locked, true);
-  assert.ok(tripped.retryAfterSec > 0);
+  const tripped = await runAtomicLoginAttempt(clientA, false);
+  assert.equal(tripped.status, "rejected");
+  if (tripped.status === "rejected") {
+    assert.equal(tripped.failedCount, MAX_LOGIN_FAILURES);
+    assert.equal(tripped.locked, true);
+    assert.ok(tripped.retryAfterSec > 0);
+  }
 
-  const blocked = await checkGlobalLoginLockout(testScope);
+  const blocked = await peekClientLoginLockout(clientA);
   assert.equal(blocked.allowed, false);
-  if (!blocked.allowed) {
-    assert.ok(blocked.retryAfterSec > 0);
-  }
 
-  // Clearing lockout restores access
-  await clearGlobalLoginFailures(testScope);
-  const restored = await checkGlobalLoginLockout(testScope);
-  assert.equal(restored.allowed, true);
+  // Other clients remain unlocked (no panel-wide DoS from one attacker bucket)
+  const other = await peekClientLoginLockout(clientB);
+  assert.equal(other.allowed, true);
+  const otherOk = await runAtomicLoginAttempt(clientB, true);
+  assert.equal(otherOk.status, "allowed");
+
+  // Successful login clears this client's lockout
+  await clearClientLoginFailures(clientA);
+  // Re-lock then clear via successful atomic attempt requires unlocked row first
+  const restoredPeek = await peekClientLoginLockout(clientA);
+  assert.equal(restoredPeek.allowed, true);
+
+  // Distinct proxy IPs map to distinct hashed client scopes
+  const req1 = new Request("https://example.test/api/auth/login", {
+    headers: { "x-forwarded-for": "203.0.113.10" },
+  });
+  const req2 = new Request("https://example.test/api/auth/login", {
+    headers: { "x-forwarded-for": "198.51.100.20" },
+  });
+  assert.notEqual(getLoginClientScopeKey(req1), getLoginClientScopeKey(req2));
+  assert.match(getLoginClientScopeKey(req1), /^client:[a-f0-9]{32}$/);
 });
 
 test("Segurança 2 e 3: token sem hash da senha no payload, rotação de senha e revogação fail-closed", async () => {
   const prevPassword = process.env.PANEL_ACCESS_PASSWORD;
+  const passwordA = `unit-test-panel-${crypto.randomBytes(16).toString("hex")}`;
+  const passwordB = `unit-test-panel-${crypto.randomBytes(16).toString("hex")}`;
   try {
-    process.env.PANEL_ACCESS_PASSWORD = "SenhaCorporativaTeste!2026";
+    process.env.PANEL_ACCESS_PASSWORD = passwordA;
     const { token, jti } = createSessionToken();
 
     // Payload MUST contain strictly jti, iat, exp — zero password hash/fingerprint
@@ -650,7 +673,7 @@ test("Segurança 2 e 3: token sem hash da senha no payload, rotação de senha e
     // Changing PANEL_ACCESS_PASSWORD invalidates existing tokens via derived HMAC key
     const fresh = createSessionToken();
     assert.ok(parseAndVerifySignature(fresh.token));
-    process.env.PANEL_ACCESS_PASSWORD = "NovaSenhaRotacionada!2026";
+    process.env.PANEL_ACCESS_PASSWORD = passwordB;
     assert.equal(parseAndVerifySignature(fresh.token), null);
   } finally {
     if (prevPassword === undefined) {
@@ -819,19 +842,20 @@ test("Histórico: consulta paginada no banco por placa sem truncar a página sil
 
 test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", () => {
   const prevSecret = process.env.TC_CRON_SECRET;
+  const cronSecret = `unit-test-cron-${crypto.randomBytes(16).toString("hex")}`;
   try {
-    process.env.TC_CRON_SECRET = "cron-secret-phenix-24h-xyz";
+    process.env.TC_CRON_SECRET = cronSecret;
 
     // Server-to-server cron request WITHOUT browser CSRF headers must pass Bearer check
     const cronReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
       method: "POST",
-      headers: { Authorization: "Bearer cron-secret-phenix-24h-xyz" },
+      headers: { Authorization: `Bearer ${cronSecret}` },
     });
     assert.equal(verifyCronBearer(cronReq), true);
 
     const wrongCronReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
       method: "POST",
-      headers: { Authorization: "Bearer wrong-token" },
+      headers: { Authorization: "Bearer unit-test-cron-wrong" },
     });
     assert.equal(verifyCronBearer(wrongCronReq), false);
 
