@@ -41,7 +41,14 @@ const INTERVAL_MS = {
 
 const CODE_7_COOLDOWN_MS = 7 * 60 * 1000; // 7 min cooldown on ErrorRequest codigo=7
 const GENERIC_ERROR_BACKOFF_MS = 60 * 1000; // 60s backoff on other errors to prevent retry storms
-const RETENTION_DAYS = 30;
+/** Position-message (tp_msg=2) retention. Default 180 days; override with MESSAGE_RETENTION_DAYS. */
+export function getMessageRetentionDays(): number {
+  const raw = process.env.MESSAGE_RETENTION_DAYS?.trim();
+  if (!raw) return 180;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 180;
+  return Math.max(30, Math.min(730, Math.floor(parsed)));
+}
 const DEFAULT_BATCH_SIZE = 200;
 
 interface SyncStateRow {
@@ -626,11 +633,11 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
 
           messagesInserted = await upsertMessagesBatch(items);
 
-          // Retention policy: prune position-only (tp_msg=2) messages older than 30 days
+          // Retention policy: prune position-only (tp_msg=2) older than MESSAGE_RETENTION_DAYS (default 180)
           await sql(
             `DELETE FROM tc_messages
              WHERE tp_msg = 2 AND dt < NOW() - ($1::int * INTERVAL '1 day')`,
-            [RETENTION_DAYS]
+            [getMessageRetentionDays()]
           );
 
           await recordEndpointSuccess(

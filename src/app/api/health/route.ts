@@ -2,7 +2,7 @@ import { jsonNoStore, verifyRequestSession } from "@/lib/auth";
 import { sql } from "@/lib/db";
 import { daysUntilBrDate, formatIsoBrt } from "@/lib/date-brt";
 import { PHENIX_17_MACROS, PHENIX_MAIN_GROUP_ID, PHENIX_MAIN_GROUP_NAME } from "@/lib/phenix-macros";
-import { ensureDataReady, syncIfNeeded } from "@/lib/sync-service";
+import { ensureDataReady, getMessageRetentionDays, syncIfNeeded } from "@/lib/sync-service";
 import { TRUCKSCONTROL_ENDPOINT } from "@/lib/truckscontrol";
 import type {
   AccessoryDistItem,
@@ -81,11 +81,19 @@ export async function GET(request: Request) {
         FROM tc_vehicles
         ORDER BY status_espelhamento ASC, placa ASC
       `),
-      sql<{ total: string; macros: string; max_mid: string | null }>(`
+      sql<{
+        total: string;
+        macros: string;
+        max_mid: string | null;
+        min_dt: string | null;
+        max_dt: string | null;
+      }>(`
         SELECT
           COUNT(*)::text AS total,
           COUNT(*) FILTER (WHERE tp_msg = 3)::text AS macros,
-          MAX(m_id)::text AS max_mid
+          MAX(m_id)::text AS max_mid,
+          MIN(dt)::text AS min_dt,
+          MAX(dt)::text AS max_dt
         FROM tc_messages
       `),
       sql<{
@@ -209,6 +217,13 @@ export async function GET(request: Request) {
       ultimoMid,
       totalMessagesStored: Number(msgCountRows[0]?.total ?? "0"),
       macroMessagesStored: Number(msgCountRows[0]?.macros ?? "0"),
+      oldestMessageIso: msgCountRows[0]?.min_dt
+        ? formatIsoBrt(new Date(msgCountRows[0].min_dt))
+        : null,
+      newestMessageIso: msgCountRows[0]?.max_dt
+        ? formatIsoBrt(new Date(msgCountRows[0].max_dt))
+        : null,
+      messageRetentionDays: getMessageRetentionDays(),
       endpoints,
       mirroringSample: mirroringAll.slice(0, 60),
       expiringMirroring,

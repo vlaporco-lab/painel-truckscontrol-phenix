@@ -223,9 +223,99 @@ export interface HealthCatalogsResponse {
   ultimoMid: string;
   totalMessagesStored: number;
   macroMessagesStored: number;
+  oldestMessageIso: string | null;
+  newestMessageIso: string | null;
+  messageRetentionDays: number;
   endpoints: EndpointSyncStatus[];
   mirroringSample: MirroringVehicleItem[];
   expiringMirroring: MirroringVehicleItem[];
   phenixMacroMap: MacroCatalogItem[];
   accessoriesDist: AccessoryDistItem[];
+}
+
+export interface HistoryQueryFilters {
+  startDate: Date;
+  endDate: Date;
+  plates: string[];
+  driverName: string | null;
+  motId: number | null;
+}
+
+export interface HistoryMessageRow {
+  mId: string;
+  veiId: number;
+  placa: string;
+  dtIso: string;
+  dtIncIso: string | null;
+  tpMsg: number;
+  ori: number | null;
+  lat: number | null;
+  lon: number | null;
+  mun: string | null;
+  uf: string | null;
+  rod: string | null;
+  rua: string | null;
+  vel: number | null;
+  evt4: number | null;
+  odm: number | null;
+  rpm: number | null;
+  bat: number | null;
+  motId: number | null;
+  motNome: string | null;
+  tfrId: number | null;
+  dMacRaw: string | null;
+  dMac: DecodedDMac | null;
+  macroName: string | null;
+  macroGroupName: string | null;
+  funcaoJornada: JourneyFunction | null;
+  kmDigitado: string | null;
+  evt54: boolean;
+  evt59: boolean;
+  mLog: boolean;
+  evtJson: Record<string, boolean | number | string>;
+  mapUrl: string | null;
+}
+
+export interface HistorySummary {
+  startIso: string;
+  endIso: string;
+  firstMessageIso: string | null;
+  lastMessageIso: string | null;
+  messageCount: number;
+  vehicleCount: number;
+  plates: string[];
+  drivers: string[];
+  driverChangesCount: number;
+  driverChanges: Array<{
+    dtIso: string;
+    placa: string;
+    motNome: string | null;
+    motId: number | null;
+  }>;
+  macrosCount: number;
+  offlineCount: number;
+  evt54Count: number;
+  stopEvents: number;
+  idleSeconds: number;
+  idleHours: number;
+  movingSeconds: number;
+  movingHours: number;
+  deltaOdmKm: number;
+  avgMovingSpeedKmh: number;
+  maxSpeedKmh: number;
+  summaryTruncated: boolean;
+  maxGapMinutes: number;
+}
+
+export interface HistoryResponse {
+  mode: DataMode;
+  generatedAtIso: string;
+  maskLgpd: boolean;
+  totalMatching: number;
+  truncatedTotal: boolean;
+  pageSize: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+  summary: HistorySummary;
+  rows: HistoryMessageRow[];
 }

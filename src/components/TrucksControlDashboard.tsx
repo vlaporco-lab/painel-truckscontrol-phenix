@@ -7,6 +7,7 @@ import {
   Clock,
   ClipboardList,
   Gauge,
+  History,
   Info,
   LogOut,
   MapPin,
@@ -19,12 +20,13 @@ import {
 import { formatBrtDisplayWithSeconds } from "@/lib/date-brt";
 import { AuxCsvPanel } from "./AuxCsvPanel";
 import { FleetLiveTab } from "./FleetLiveTab";
+import { HistoryTab } from "./HistoryTab";
 import { IdleSpeedTab } from "./IdleSpeedTab";
 import { MacrosJourneyTab } from "./MacrosJourneyTab";
 import { HealthCatalogsTab } from "./HealthCatalogsTab";
 import type { DataMode, FleetMetadataRow } from "@/lib/types";
 
-type TabId = "fleet" | "idle" | "macros" | "health";
+type TabId = "fleet" | "idle" | "macros" | "history" | "health";
 
 const AUTO_REFRESH_INTERVAL_MS = 60_000;
 
@@ -128,6 +130,7 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
     { id: "fleet", label: "Frota ao Vivo & GPS", icon: <MapPin className="h-4 w-4" /> },
     { id: "idle", label: "Motor Ligado Parado & Vel.", icon: <Gauge className="h-4 w-4" /> },
     { id: "macros", label: "Macros & Jornada", icon: <ClipboardList className="h-4 w-4" /> },
+    { id: "history", label: "Histórico", icon: <History className="h-4 w-4" /> },
     { id: "health", label: "Saúde & Catálogos", icon: <Activity className="h-4 w-4" /> },
   ];
 
@@ -318,6 +321,15 @@ export function TrucksControlDashboard({ initialMode }: TrucksControlDashboardPr
             refreshTick={refreshTick}
             onAutoRefreshChange={setIsAutoRefreshing}
             onConsumeInitialPlate={() => setInspectPlateForMacros(null)}
+            onModeDetected={setMode}
+            onUpdated={handleUpdated}
+          />
+        )}
+
+        {activeTab === "history" && (
+          <HistoryTab
+            refreshTick={refreshTick}
+            onAutoRefreshChange={setIsAutoRefreshing}
             onModeDetected={setMode}
             onUpdated={handleUpdated}
           />
