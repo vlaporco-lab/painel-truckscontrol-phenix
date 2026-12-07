@@ -6,20 +6,34 @@ import { sql, withTransaction, type SqlExecutor } from "./db";
 export const SESSION_COOKIE_NAME = "phenix_tc_session";
 export const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60; // 12 hours
 
-/** @deprecated Kept as alias for tests; lockout is per-client, not panel-wide. */
-export const GLOBAL_AUTH_LOCKOUT_SCOPE = "panel_password_global";
+/** Fixed client buckets so tc_auth_lockout cannot grow per forged IP. */
+export const LOGIN_CLIENT_BUCKET_COUNT = 64;
+export const GLOBAL_LOGIN_FAIL_SCOPE = "panel_fail_global";
+export const GLOBAL_LOGIN_RATE_SCOPE = "panel_rate_global";
+/** @deprecated Legacy alias — not used for panel-wide hard lock. */
+export const GLOBAL_AUTH_LOCKOUT_SCOPE = GLOBAL_LOGIN_FAIL_SCOPE;
 export const MAX_LOGIN_FAILURES = 5;
 /** @deprecated Use MAX_LOGIN_FAILURES */
 export const MAX_GLOBAL_LOGIN_FAILURES = MAX_LOGIN_FAILURES;
-export const LOGIN_WINDOW_SECONDS = 15 * 60; // 15 minutes
-export const LOGIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+export const LOGIN_WINDOW_SECONDS = 15 * 60; // 15 minutes (bucket + global failure windows)
+export const LOGIN_LOCKOUT_SECONDS = 15 * 60; // bucket lock only (never panel-wide)
+export const GLOBAL_FAILURES_BEFORE_THROTTLE = 10;
+export const GLOBAL_MAX_ATTEMPTS_PER_MINUTE = 20;
+export const GLOBAL_RATE_WINDOW_SECONDS = 60;
 const BASE_LOGIN_FAILURE_DELAY_MS = 350;
 const SIGNING_KEY_SALT = "phenix-tc-session-kdf-v2";
 
 export type LoginAttemptOutcome =
-  | { status: "allowed" }
-  | { status: "locked"; retryAfterSec: number; failedCount: number }
-  | { status: "rejected"; failedCount: number; locked: boolean; retryAfterSec: number };
+  | { status: "allowed"; delayMs: number }
+  | { status: "locked"; retryAfterSec: number; failedCount: number; delayMs: number }
+  | { status: "throttled"; retryAfterSec: number; failedCount: number; delayMs: number }
+  | {
+      status: "rejected";
+      failedCount: number;
+      locked: boolean;
+      retryAfterSec: number;
+      delayMs: number;
+    };
 
 export interface SessionPayload {
   jti: string;
@@ -268,17 +282,35 @@ export function verifyCsrfHeaders(request: Request): { ok: true } | { ok: false;
 }
 
 /**
- * Best-effort per-client lockout key from reverse-proxy headers (hashed; never stored raw).
- * Spoofable headers cannot lock the whole panel — only that client bucket.
+ * Uses only the last X-Forwarded-For hop (typically appended by the hosting reverse proxy).
+ * Does NOT trust the first hop / X-Real-IP / CF-Connecting-IP (client-spoofable).
+ * Maps into a fixed bucket id so the lockout table cannot grow without bound.
  */
+export function getTrustedProxyHop(request: Request): string {
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff) {
+    const parts = xff
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return "unknown";
+}
+
 export function getLoginClientScopeKey(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
-  const realIp = request.headers.get("x-real-ip")?.trim() ?? "";
-  const cfIp = request.headers.get("cf-connecting-ip")?.trim() ?? "";
-  const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ?? "";
-  const raw = forwarded || realIp || cfIp || vercelIp || "unknown";
-  const digest = sha256Buffer(`login-client-v1:${raw}`).toString("hex").slice(0, 32);
-  return `client:${digest}`;
+  const hop = getTrustedProxyHop(request);
+  const digest = sha256Buffer(`login-bucket-v2:${hop}`).toString("hex");
+  const bucket = Number(BigInt(`0x${digest.slice(0, 8)}`) % BigInt(LOGIN_CLIENT_BUCKET_COUNT));
+  return `bucket:${bucket}`;
+}
+
+export function progressiveLoginDelayMs(globalFailures: number): number {
+  if (globalFailures < GLOBAL_FAILURES_BEFORE_THROTTLE) {
+    return BASE_LOGIN_FAILURE_DELAY_MS * Math.max(1, Math.min(3, globalFailures || 1));
+  }
+  const over = globalFailures - GLOBAL_FAILURES_BEFORE_THROTTLE + 1;
+  return BASE_LOGIN_FAILURE_DELAY_MS * Math.min(20, 3 + over);
 }
 
 function lockedRetryAfterSec(lockedUntil: string | null | undefined): number | null {
@@ -290,8 +322,7 @@ function lockedRetryAfterSec(lockedUntil: string | null | undefined): number | n
 }
 
 /**
- * Cheap read-only peek: if this client is already locked, return 429 without writing.
- * Fail-closed if the DB is unavailable.
+ * Cheap read-only peek for a bucket hard-lock (no writes). Fail-closed if DB is down.
  */
 export async function peekClientLoginLockout(
   scopeKey: string
@@ -329,9 +360,13 @@ async function ensureLockoutRow(tx: SqlExecutor, scopeKey: string): Promise<void
 async function readLockoutForUpdate(
   tx: SqlExecutor,
   scopeKey: string
-): Promise<{ failedCount: number; lockedUntil: string | null }> {
-  const rows = await tx<{ failed_count: string; locked_until: string | null }>(
-    `SELECT failed_count::text, locked_until::text
+): Promise<{ failedCount: number; lockedUntil: string | null; windowStartedAt: string | null }> {
+  const rows = await tx<{
+    failed_count: string;
+    locked_until: string | null;
+    window_started_at: string | null;
+  }>(
+    `SELECT failed_count::text, locked_until::text, window_started_at::text
      FROM tc_auth_lockout
      WHERE scope_key = $1
      FOR UPDATE`,
@@ -340,72 +375,207 @@ async function readLockoutForUpdate(
   return {
     failedCount: Number(rows[0]?.failed_count ?? "0"),
     lockedUntil: rows[0]?.locked_until ?? null,
+    windowStartedAt: rows[0]?.window_started_at ?? null,
+  };
+}
+
+async function pruneAuthLockoutRows(tx: SqlExecutor): Promise<void> {
+  // Clear expired bucket locks and drop stale idle bucket rows (globals are reset, not deleted).
+  await tx(
+    `UPDATE tc_auth_lockout
+     SET failed_count = 0, locked_until = NULL, window_started_at = NOW(), updated_at = NOW()
+     WHERE scope_key LIKE 'bucket:%'
+       AND locked_until IS NOT NULL
+       AND locked_until < NOW()`
+  );
+  await tx(
+    `DELETE FROM tc_auth_lockout
+     WHERE scope_key LIKE 'bucket:%'
+       AND (locked_until IS NULL OR locked_until < NOW())
+       AND updated_at < NOW() - INTERVAL '2 hours'
+       AND failed_count = 0`
+  );
+  // Drop any legacy unbounded client:* rows from earlier designs
+  await tx(`DELETE FROM tc_auth_lockout WHERE scope_key LIKE 'client:%'`);
+}
+
+async function bumpWindowCounter(
+  tx: SqlExecutor,
+  scopeKey: string,
+  windowSeconds: number,
+  lockAfterCount: number | null,
+  lockSeconds: number
+): Promise<{ failedCount: number; lockedUntil: string | null }> {
+  const rows = await tx<{ failed_count: string; locked_until: string | null }>(
+    `UPDATE tc_auth_lockout
+     SET
+       failed_count = CASE
+         WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second') THEN 1
+         ELSE failed_count + 1
+       END,
+       window_started_at = CASE
+         WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second') THEN NOW()
+         ELSE window_started_at
+       END,
+       locked_until = CASE
+         WHEN $3::bigint IS NULL THEN NULL
+         WHEN (
+           CASE
+             WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second') THEN 1
+             ELSE failed_count + 1
+           END
+         ) >= $3::bigint
+           THEN NOW() + ($4::int * INTERVAL '1 second')
+         ELSE locked_until
+       END,
+       updated_at = NOW()
+     WHERE scope_key = $1
+     RETURNING failed_count::text, locked_until::text`,
+    [
+      scopeKey,
+      windowSeconds,
+      lockAfterCount === null ? null : String(lockAfterCount),
+      lockSeconds,
+    ]
+  );
+  return {
+    failedCount: Number(rows[0]?.failed_count ?? "1"),
+    lockedUntil: rows[0]?.locked_until ?? null,
   };
 }
 
 /**
- * Atomically evaluates one login attempt under a per-client row lock (FOR UPDATE).
- * Password verification runs inside the same transaction so concurrent attempts cannot
- * bypass the failure budget (no check-then-act race across requests).
+ * Atomic login gate: fixed client bucket + global failure/rate rows under FOR UPDATE.
+ * - Bucket may hard-lock for LOGIN_LOCKOUT_SECONDS after MAX_LOGIN_FAILURES (not panel-wide).
+ * - Global never hard-locks the panel; after GLOBAL_FAILURES_BEFORE_THROTTLE failures it
+ *   enforces progressive delay and GLOBAL_MAX_ATTEMPTS_PER_MINUTE.
+ * - Authenticated sessions are unaffected (this only gates /api/auth/login).
  */
 export async function runAtomicLoginAttempt(
-  scopeKey: string,
+  bucketScopeKey: string,
   passwordOk: boolean
 ): Promise<LoginAttemptOutcome> {
+  if (!bucketScopeKey.startsWith("bucket:")) {
+    throw new Error("Escopo de login inválido.");
+  }
+
   return withTransaction(async (tx) => {
-    await ensureLockoutRow(tx, scopeKey);
-    const state = await readLockoutForUpdate(tx, scopeKey);
-    const alreadyLocked = lockedRetryAfterSec(state.lockedUntil);
-    if (alreadyLocked !== null) {
+    await pruneAuthLockoutRows(tx);
+
+    // Lock order is fixed to avoid deadlocks
+    await ensureLockoutRow(tx, GLOBAL_LOGIN_FAIL_SCOPE);
+    await ensureLockoutRow(tx, GLOBAL_LOGIN_RATE_SCOPE);
+    await ensureLockoutRow(tx, bucketScopeKey);
+
+    const failGlobal = await readLockoutForUpdate(tx, GLOBAL_LOGIN_FAIL_SCOPE);
+    const rateGlobal = await readLockoutForUpdate(tx, GLOBAL_LOGIN_RATE_SCOPE);
+    const bucket = await readLockoutForUpdate(tx, bucketScopeKey);
+
+    const bucketLocked = lockedRetryAfterSec(bucket.lockedUntil);
+    if (bucketLocked !== null) {
       return {
         status: "locked" as const,
-        retryAfterSec: alreadyLocked,
-        failedCount: state.failedCount,
+        retryAfterSec: bucketLocked,
+        failedCount: bucket.failedCount,
+        delayMs: progressiveLoginDelayMs(failGlobal.failedCount),
       };
     }
 
-    if (passwordOk) {
-      await tx("DELETE FROM tc_auth_lockout WHERE scope_key = $1", [scopeKey]);
-      return { status: "allowed" as const };
+    // Refresh global failure window if expired (without increment yet)
+    let globalFailCount = failGlobal.failedCount;
+    if (failGlobal.windowStartedAt) {
+      const started = new Date(failGlobal.windowStartedAt).getTime();
+      if (Number.isFinite(started) && Date.now() - started > LOGIN_WINDOW_SECONDS * 1000) {
+        globalFailCount = 0;
+      }
     }
 
-    const rows = await tx<{ failed_count: string; locked_until: string | null }>(
-      `UPDATE tc_auth_lockout
-       SET
-         failed_count = CASE
-           WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second')
-             THEN 1
-           ELSE failed_count + 1
-         END,
-         window_started_at = CASE
-           WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second')
-             THEN NOW()
-           ELSE window_started_at
-         END,
-         locked_until = CASE
-           WHEN (
-             CASE
-               WHEN window_started_at < NOW() - ($2::int * INTERVAL '1 second')
-                 THEN 1
-               ELSE failed_count + 1
-             END
-           ) >= $3::bigint
-             THEN NOW() + ($4::int * INTERVAL '1 second')
-           ELSE NULL
-         END,
-         updated_at = NOW()
-       WHERE scope_key = $1
-       RETURNING failed_count::text, locked_until::text`,
-      [scopeKey, LOGIN_WINDOW_SECONDS, String(MAX_LOGIN_FAILURES), LOGIN_LOCKOUT_SECONDS]
+    // Rate window: reset if older than 60s
+    let rateCount = rateGlobal.failedCount;
+    let rateWindowAgeSec = 0;
+    if (rateGlobal.windowStartedAt) {
+      const started = new Date(rateGlobal.windowStartedAt).getTime();
+      if (Number.isFinite(started)) {
+        rateWindowAgeSec = Math.max(0, Math.floor((Date.now() - started) / 1000));
+        if (rateWindowAgeSec >= GLOBAL_RATE_WINDOW_SECONDS) {
+          rateCount = 0;
+        }
+      }
+    }
+
+    const throttleActive = globalFailCount >= GLOBAL_FAILURES_BEFORE_THROTTLE;
+    if (throttleActive && rateCount >= GLOBAL_MAX_ATTEMPTS_PER_MINUTE) {
+      const retryAfterSec = Math.max(1, GLOBAL_RATE_WINDOW_SECONDS - rateWindowAgeSec);
+      return {
+        status: "throttled" as const,
+        retryAfterSec,
+        failedCount: globalFailCount,
+        delayMs: progressiveLoginDelayMs(globalFailCount),
+      };
+    }
+
+    // Count this password attempt toward the global per-minute budget (no hard panel lock)
+    const rateAfter = await bumpWindowCounter(
+      tx,
+      GLOBAL_LOGIN_RATE_SCOPE,
+      GLOBAL_RATE_WINDOW_SECONDS,
+      null,
+      0
     );
 
-    const failedCount = Number(rows[0]?.failed_count ?? "1");
-    const retryAfterSec = lockedRetryAfterSec(rows[0]?.locked_until) ?? 0;
+    if (passwordOk) {
+      await tx(
+        `UPDATE tc_auth_lockout
+         SET failed_count = 0, locked_until = NULL, window_started_at = NOW(), updated_at = NOW()
+         WHERE scope_key = $1`,
+        [bucketScopeKey]
+      );
+      await tx(
+        `UPDATE tc_auth_lockout
+         SET failed_count = 0, locked_until = NULL, window_started_at = NOW(), updated_at = NOW()
+         WHERE scope_key = $1`,
+        [GLOBAL_LOGIN_FAIL_SCOPE]
+      );
+      return { status: "allowed" as const, delayMs: 0 };
+    }
+
+    const bucketAfter = await bumpWindowCounter(
+      tx,
+      bucketScopeKey,
+      LOGIN_WINDOW_SECONDS,
+      MAX_LOGIN_FAILURES,
+      LOGIN_LOCKOUT_SECONDS
+    );
+    const failAfter = await bumpWindowCounter(
+      tx,
+      GLOBAL_LOGIN_FAIL_SCOPE,
+      LOGIN_WINDOW_SECONDS,
+      null,
+      0
+    );
+
+    const retryAfterSec = lockedRetryAfterSec(bucketAfter.lockedUntil) ?? 0;
+    const delayMs = progressiveLoginDelayMs(failAfter.failedCount);
+
+    // If we just crossed the global rate ceiling on this failure, prefer throttled messaging
+    if (
+      failAfter.failedCount >= GLOBAL_FAILURES_BEFORE_THROTTLE &&
+      rateAfter.failedCount >= GLOBAL_MAX_ATTEMPTS_PER_MINUTE
+    ) {
+      return {
+        status: "throttled" as const,
+        retryAfterSec: GLOBAL_RATE_WINDOW_SECONDS,
+        failedCount: failAfter.failedCount,
+        delayMs,
+      };
+    }
+
     return {
       status: "rejected" as const,
-      failedCount,
+      failedCount: bucketAfter.failedCount,
       locked: retryAfterSec > 0,
       retryAfterSec,
+      delayMs,
     };
   });
 }
@@ -415,10 +585,10 @@ export async function recordGlobalLoginFailure(
   scopeKey: string
 ): Promise<{ failedCount: number; locked: boolean; retryAfterSec: number }> {
   const outcome = await runAtomicLoginAttempt(scopeKey, false);
-  if (outcome.status === "locked") {
+  if (outcome.status === "locked" || outcome.status === "throttled") {
     return {
       failedCount: outcome.failedCount,
-      locked: true,
+      locked: outcome.status === "locked",
       retryAfterSec: outcome.retryAfterSec,
     };
   }
@@ -441,9 +611,13 @@ export async function clearGlobalLoginFailures(scopeKey: string): Promise<void> 
   await clearClientLoginFailures(scopeKey);
 }
 
-export async function applyFailureDelay(failedCount = 1): Promise<void> {
-  const step = Math.max(1, Math.min(5, Math.floor(failedCount)));
-  await new Promise((resolve) => setTimeout(resolve, BASE_LOGIN_FAILURE_DELAY_MS * step));
+export async function applyFailureDelay(failedCountOrMs = 1): Promise<void> {
+  // Prefer explicit ms when large; otherwise treat as failedCount steps.
+  const ms =
+    failedCountOrMs >= 50
+      ? failedCountOrMs
+      : progressiveLoginDelayMs(Math.max(1, Math.floor(failedCountOrMs)));
+  await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function verifyCronBearer(request: Request): boolean {

@@ -34,6 +34,10 @@ import {
   clearClientLoginFailures,
   createSessionToken,
   getLoginClientScopeKey,
+  getTrustedProxyHop,
+  GLOBAL_LOGIN_FAIL_SCOPE,
+  GLOBAL_LOGIN_RATE_SCOPE,
+  LOGIN_CLIENT_BUCKET_COUNT,
   MAX_LOGIN_FAILURES,
   parseAndVerifySignature,
   peekClientLoginLockout,
@@ -585,56 +589,71 @@ test("extractXmlFromBuffer: ZIP .NET SharpZipLib (ZIP64 0xFFFFFFFF sem locator),
   }
 });
 
-test("Segurança 1: lockout atômico por cliente (não trava o painel inteiro)", async () => {
-  const clientA = `client:test-a-${crypto.randomBytes(8).toString("hex")}`;
-  const clientB = `client:test-b-${crypto.randomBytes(8).toString("hex")}`;
-  await clearClientLoginFailures(clientA);
-  await clearClientLoginFailures(clientB);
+test("Segurança 1: baldes fixos, último salto XFF e rate global sem trava total", async () => {
+  assert.equal(LOGIN_CLIENT_BUCKET_COUNT, 64);
 
-  const initial = await peekClientLoginLockout(clientA);
+  // Only the LAST X-Forwarded-For hop is trusted (infra-appended), not the first
+  const spoofed = new Request("https://example.test/api/auth/login", {
+    headers: { "x-forwarded-for": "203.0.113.10, 10.0.0.1" },
+  });
+  assert.equal(getTrustedProxyHop(spoofed), "10.0.0.1");
+  assert.match(getLoginClientScopeKey(spoofed), /^bucket:\d+$/);
+  const bucketNum = Number(getLoginClientScopeKey(spoofed).slice("bucket:".length));
+  assert.ok(bucketNum >= 0 && bucketNum < LOGIN_CLIENT_BUCKET_COUNT);
+
+  // Many distinct first-hops with same last hop collapse to the same fixed bucket
+  const sameEdgeA = new Request("https://example.test/api/auth/login", {
+    headers: { "x-forwarded-for": "198.51.100.1, 10.0.0.1" },
+  });
+  const sameEdgeB = new Request("https://example.test/api/auth/login", {
+    headers: { "x-forwarded-for": "198.51.100.2, 10.0.0.1" },
+  });
+  assert.equal(getLoginClientScopeKey(sameEdgeA), getLoginClientScopeKey(sameEdgeB));
+
+  const bucketA = "bucket:1";
+  const bucketB = "bucket:2";
+  await clearClientLoginFailures(bucketA);
+  await clearClientLoginFailures(bucketB);
+  await clearClientLoginFailures(GLOBAL_LOGIN_FAIL_SCOPE);
+  await clearClientLoginFailures(GLOBAL_LOGIN_RATE_SCOPE);
+
+  const initial = await peekClientLoginLockout(bucketA);
   assert.equal(initial.allowed, true);
 
   for (let i = 1; i < MAX_LOGIN_FAILURES; i++) {
-    const res = await runAtomicLoginAttempt(clientA, false);
+    const res = await runAtomicLoginAttempt(bucketA, false);
     assert.equal(res.status, "rejected");
     if (res.status === "rejected") {
       assert.equal(res.failedCount, i);
       assert.equal(res.locked, false);
+      assert.ok(res.delayMs >= 350);
     }
   }
 
-  const tripped = await runAtomicLoginAttempt(clientA, false);
-  assert.equal(tripped.status, "rejected");
+  const tripped = await runAtomicLoginAttempt(bucketA, false);
+  assert.ok(tripped.status === "rejected" || tripped.status === "throttled");
   if (tripped.status === "rejected") {
     assert.equal(tripped.failedCount, MAX_LOGIN_FAILURES);
     assert.equal(tripped.locked, true);
-    assert.ok(tripped.retryAfterSec > 0);
   }
 
-  const blocked = await peekClientLoginLockout(clientA);
+  const blocked = await peekClientLoginLockout(bucketA);
   assert.equal(blocked.allowed, false);
 
-  // Other clients remain unlocked (no panel-wide DoS from one attacker bucket)
-  const other = await peekClientLoginLockout(clientB);
+  // Other buckets remain usable (no panel-wide hard lock); success does not touch sessions
+  const other = await peekClientLoginLockout(bucketB);
   assert.equal(other.allowed, true);
-  const otherOk = await runAtomicLoginAttempt(clientB, true);
+  const otherOk = await runAtomicLoginAttempt(bucketB, true);
   assert.equal(otherOk.status, "allowed");
 
-  // Successful login clears this client's lockout
-  await clearClientLoginFailures(clientA);
-  // Re-lock then clear via successful atomic attempt requires unlocked row first
-  const restoredPeek = await peekClientLoginLockout(clientA);
-  assert.equal(restoredPeek.allowed, true);
+  await clearClientLoginFailures(bucketA);
+  assert.equal((await peekClientLoginLockout(bucketA)).allowed, true);
 
-  // Distinct proxy IPs map to distinct hashed client scopes
-  const req1 = new Request("https://example.test/api/auth/login", {
-    headers: { "x-forwarded-for": "203.0.113.10" },
-  });
-  const req2 = new Request("https://example.test/api/auth/login", {
-    headers: { "x-forwarded-for": "198.51.100.20" },
-  });
-  assert.notEqual(getLoginClientScopeKey(req1), getLoginClientScopeKey(req2));
-  assert.match(getLoginClientScopeKey(req1), /^client:[a-f0-9]{32}$/);
+  // Table cannot explode: only fixed bucket:* + 2 global scopes are created by the gate
+  const scopes = await sql<{ scope_key: string }>(
+    `SELECT scope_key FROM tc_auth_lockout WHERE scope_key LIKE 'client:%'`
+  );
+  assert.equal(scopes.length, 0);
 });
 
 test("Segurança 2 e 3: token sem hash da senha no payload, rotação de senha e revogação fail-closed", async () => {

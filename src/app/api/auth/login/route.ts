@@ -15,6 +15,12 @@ import {
 
 export const dynamic = "force-dynamic";
 
+function tooManyAttemptsResponse(retryAfterSec: number, message: string) {
+  const res = jsonNoStore({ error: message }, { status: 429 });
+  res.headers.set("Retry-After", String(Math.max(1, retryAfterSec)));
+  return res;
+}
+
 export async function POST(request: Request) {
   const csrf = verifyCsrfHeaders(request);
   if (!csrf.ok) {
@@ -33,7 +39,7 @@ export async function POST(request: Request) {
 
   const scopeKey = getLoginClientScopeKey(request);
 
-  // Cheap read-only peek: already-locked clients exit without a write (pool-friendly).
+  // Cheap read-only peek for bucket hard-lock (no write / no row creation).
   let peek: { allowed: true } | { allowed: false; retryAfterSec: number };
   try {
     peek = await peekClientLoginLockout(scopeKey);
@@ -45,16 +51,12 @@ export async function POST(request: Request) {
   }
 
   if (!peek.allowed) {
-    const res = jsonNoStore(
-      {
-        error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
-          peek.retryAfterSec / 60
-        )} minuto(s).`,
-      },
-      { status: 429 }
+    return tooManyAttemptsResponse(
+      peek.retryAfterSec,
+      `Acesso temporariamente limitado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
+        peek.retryAfterSec / 60
+      )} minuto(s).`
     );
-    res.headers.set("Retry-After", String(peek.retryAfterSec));
-    return res;
   }
 
   let password = "";
@@ -71,7 +73,6 @@ export async function POST(request: Request) {
 
   let outcome;
   try {
-    // Atomic FOR UPDATE: verify + record/clear happen under one row lock (no check-then-act race).
     outcome = await runAtomicLoginAttempt(scopeKey, passwordOk);
   } catch {
     return jsonNoStore(
@@ -80,36 +81,32 @@ export async function POST(request: Request) {
     );
   }
 
-  if (outcome.status === "locked") {
-    const res = jsonNoStore(
-      {
-        error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
-          outcome.retryAfterSec / 60
-        )} minuto(s).`,
-      },
-      { status: 429 }
+  if (outcome.status === "locked" || outcome.status === "throttled") {
+    await applyFailureDelay(outcome.delayMs);
+    return tooManyAttemptsResponse(
+      outcome.retryAfterSec,
+      outcome.status === "throttled"
+        ? `Muitas tentativas de login no momento. Aguarde ${outcome.retryAfterSec} segundo(s) e tente novamente.`
+        : `Acesso temporariamente limitado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
+            outcome.retryAfterSec / 60
+          )} minuto(s).`
     );
-    res.headers.set("Retry-After", String(outcome.retryAfterSec));
-    return res;
   }
 
   if (outcome.status === "rejected") {
-    await applyFailureDelay(outcome.failedCount);
+    await applyFailureDelay(outcome.delayMs);
     if (outcome.locked) {
-      const res = jsonNoStore(
-        {
-          error: `Acesso temporariamente bloqueado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
-            outcome.retryAfterSec / 60
-          )} minuto(s).`,
-        },
-        { status: 429 }
+      return tooManyAttemptsResponse(
+        outcome.retryAfterSec,
+        `Acesso temporariamente limitado após múltiplas tentativas inválidas. Tente novamente em ${Math.ceil(
+          outcome.retryAfterSec / 60
+        )} minuto(s).`
       );
-      res.headers.set("Retry-After", String(outcome.retryAfterSec));
-      return res;
     }
     return jsonNoStore({ error: "Senha corporativa incorreta." }, { status: 401 });
   }
 
+  // outcome.status === "allowed" — sessions already authenticated are never touched here
   const { token, exp } = createSessionToken();
   const res = jsonNoStore({ authenticated: true, expiresAt: exp });
   res.cookies.set({
