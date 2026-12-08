@@ -1,0 +1,80 @@
+name: Smoke import rate limit
+
+on:
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Authenticated burst against /api/import/history
+        env:
+          TC_CRON_SECRET: ${{ secrets.TC_CRON_SECRET }}
+          TC_IMPORT_SECRET: ${{ secrets.TC_IMPORT_SECRET }}
+          IMPORT_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/import/history
+        run: |
+          set -euo pipefail
+          SECRET="${TC_IMPORT_SECRET:-}"
+          if [ -z "${SECRET}" ]; then
+            SECRET="${TC_CRON_SECRET:-}"
+          fi
+          if [ -z "${SECRET}" ]; then
+            echo "Erro: nenhum secret Bearer configurado no repositório." >&2
+            exit 1
+          fi
+          # Never print secret. Only status histogram.
+          python3 - <<'PY'
+          import collections, json, os, urllib.request, urllib.error
+          secret = os.environ["SECRET"] if False else None
+          PY
+          export BEARER_SECRET="$SECRET"
+          unset TC_CRON_SECRET TC_IMPORT_SECRET SECRET
+          python3 - <<'PY'
+          import collections, json, os, urllib.request, urllib.error
+          secret = os.environ.pop("BEARER_SECRET")
+          url = os.environ["IMPORT_ENDPOINT"]
+          counts = collections.Counter()
+          first_non_ok = None
+          n = 80
+          body = b'{"action":"status"}'
+          for i in range(n):
+              req = urllib.request.Request(
+                  url,
+                  data=body,
+                  method="POST",
+                  headers={
+                      "authorization": f"Bearer {secret}",
+                      "content-type": "application/json",
+                      "accept": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as res:
+                      code = res.status
+                      raw = res.read(200)
+              except urllib.error.HTTPError as e:
+                  code = e.code
+                  raw = e.read(200)
+              counts[str(code)] += 1
+              if code != 200 and first_non_ok is None:
+                  first_non_ok = {
+                      "i": i + 1,
+                      "status": code,
+                      "body_prefix": raw.decode("utf-8", "replace")[:120],
+                  }
+          # erase secret from memory as best-effort
+          secret = None
+          out = {
+              "kind": "auth_bearer_burst",
+              "n": n,
+              "counts": dict(counts),
+              "first_non_ok": first_non_ok,
+              "ok": counts.get("200", 0) == n and "429" not in counts,
+          }
+          print(json.dumps(out, ensure_ascii=False))
+          if not out["ok"]:
+              raise SystemExit(1)
+          PY
