@@ -629,6 +629,52 @@ export function verifyCronBearer(request: Request): boolean {
   return timingSafeEqualsSecret(match[1].trim(), secret);
 }
 
+/**
+ * Server-to-server auth for historical XLS import.
+ * Prefers TC_IMPORT_SECRET; falls back to TC_CRON_SECRET / JORNADA_CRON_SECRET.
+ */
+export function verifyImportBearer(request: Request): boolean {
+  const auth = request.headers.get("authorization") ?? "";
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  if (!match) return false;
+  const candidate = match[1].trim();
+  if (!candidate) return false;
+
+  const secrets = [
+    process.env.TC_IMPORT_SECRET?.trim() ?? "",
+    process.env.TC_CRON_SECRET?.trim() ?? "",
+    process.env.JORNADA_CRON_SECRET?.trim() ?? "",
+  ].filter((s) => s.length > 0);
+
+  for (const secret of secrets) {
+    if (timingSafeEqualsSecret(candidate, secret)) return true;
+  }
+  return false;
+}
+
+const importRateState = globalThis as unknown as {
+  __tcImportRate?: { windowStartMs: number; count: number };
+};
+
+/** Simple process-local rate limit for import API (defense in depth on serverless). */
+export function consumeImportRateLimit(
+  limitPerMinute = 40
+): { ok: true } | { ok: false; retryAfterSec: number } {
+  const now = Date.now();
+  const state = importRateState.__tcImportRate ?? { windowStartMs: now, count: 0 };
+  if (now - state.windowStartMs >= 60_000) {
+    state.windowStartMs = now;
+    state.count = 0;
+  }
+  state.count += 1;
+  importRateState.__tcImportRate = state;
+  if (state.count > limitPerMinute) {
+    const retryAfterSec = Math.max(1, Math.ceil((60_000 - (now - state.windowStartMs)) / 1000));
+    return { ok: false, retryAfterSec };
+  }
+  return { ok: true };
+}
+
 export function jsonNoStore(data: unknown, init?: ResponseInit): NextResponse {
   const res = NextResponse.json(data, init);
   res.headers.set("Cache-Control", "no-store, private");
