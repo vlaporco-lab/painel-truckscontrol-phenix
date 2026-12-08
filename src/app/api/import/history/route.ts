@@ -13,12 +13,28 @@ import {
 import {
   IMPORT_BATCH_MAX_ROWS,
   IMPORT_MAX_BODY_BYTES,
-  IMPORT_RATE_LIMIT_PER_MINUTE,
+  IMPORT_RATE_LIMIT_AUTH_PER_MINUTE,
+  IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE,
   type NormalizedImportMacro,
 } from "@/lib/xls-macro-import";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+
+function rateLimitResponse(retryAfterSec: number) {
+  return jsonNoStore(
+    { error: "Rate limit. Tente novamente em breve.", retryAfterSec },
+    { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+  );
+}
+
+/** Unauth: limite baixo. Auth com Bearer de import: limite alto (CLI histórico). */
+function enforceImportRateLimit(authenticated: boolean) {
+  if (authenticated) {
+    return consumeImportRateLimit(IMPORT_RATE_LIMIT_AUTH_PER_MINUTE, "import-auth");
+  }
+  return consumeImportRateLimit(IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE, "import-unauth");
+}
 
 function readFileMeta(raw: unknown): ImportFileMeta | null {
   if (!raw || typeof raw !== "object") return null;
@@ -78,15 +94,13 @@ function readRows(raw: unknown): NormalizedImportMacro[] | null {
 
 /** GET: metadata for CLI (skip window + optional file status). Never logs secrets/payloads. */
 export async function GET(request: Request) {
-  if (!verifyImportBearer(request)) {
-    return jsonNoStore({ error: "Não autorizado." }, { status: 401 });
-  }
-  const rate = consumeImportRateLimit(IMPORT_RATE_LIMIT_PER_MINUTE);
+  const authenticated = verifyImportBearer(request);
+  const rate = enforceImportRateLimit(authenticated);
   if (!rate.ok) {
-    return jsonNoStore(
-      { error: "Rate limit. Tente novamente em breve.", retryAfterSec: rate.retryAfterSec },
-      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } }
-    );
+    return rateLimitResponse(rate.retryAfterSec);
+  }
+  if (!authenticated) {
+    return jsonNoStore({ error: "Não autorizado." }, { status: 401 });
   }
 
   try {
@@ -106,15 +120,13 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  if (!verifyImportBearer(request)) {
-    return jsonNoStore({ error: "Não autorizado." }, { status: 401 });
-  }
-  const rate = consumeImportRateLimit(IMPORT_RATE_LIMIT_PER_MINUTE);
+  const authenticated = verifyImportBearer(request);
+  const rate = enforceImportRateLimit(authenticated);
   if (!rate.ok) {
-    return jsonNoStore(
-      { error: "Rate limit. Tente novamente em breve.", retryAfterSec: rate.retryAfterSec },
-      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } }
-    );
+    return rateLimitResponse(rate.retryAfterSec);
+  }
+  if (!authenticated) {
+    return jsonNoStore({ error: "Não autorizado." }, { status: 401 });
   }
 
   const contentLength = Number(request.headers.get("content-length") ?? "0");

@@ -20,6 +20,15 @@ import {
 } from "../src/lib/import-service.ts";
 import { sql } from "../src/lib/db.ts";
 import { timingSafeEqualsSecret, verifyImportBearer, consumeImportRateLimit } from "../src/lib/auth.ts";
+import {
+  IMPORT_RATE_LIMIT_AUTH_PER_MINUTE,
+  IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE,
+} from "../src/lib/xls-macro-import.ts";
+import {
+  computeImportBackoffMs,
+  isRetryableImportStatus,
+  parseRetryAfterSec,
+} from "../src/lib/import-cli-retry.ts";
 
 function macroRow(partial: Partial<XlsMacroRawRow> & { descricao: string; data: number }): XlsMacroRawRow {
   return {
@@ -128,10 +137,10 @@ test("verifyImportBearer timing-safe e rate limit básico", () => {
   assert.equal(verifyImportBearer(badReq), false);
   assert.equal(timingSafeEqualsSecret("a", "a"), true);
 
-  // Rate limit should eventually trip
+  // Rate limit should eventually trip (bucket isolado)
   let blocked = false;
   for (let i = 0; i < 50; i++) {
-    const r = consumeImportRateLimit(5);
+    const r = consumeImportRateLimit(5, "test-basic");
     if (!r.ok) {
       blocked = true;
       break;
@@ -139,6 +148,55 @@ test("verifyImportBearer timing-safe e rate limit básico", () => {
   }
   assert.equal(blocked, true);
   delete process.env.TC_IMPORT_SECRET;
+});
+
+test("rate limit: unauth baixo vs auth alto em buckets separados", () => {
+  const unauthBucket = `test-unauth-${Date.now()}`;
+  const authBucket = `test-auth-${Date.now()}`;
+
+  let unauthBlockedAt = 0;
+  for (let i = 1; i <= IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE + 5; i++) {
+    const r = consumeImportRateLimit(IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE, unauthBucket);
+    if (!r.ok) {
+      unauthBlockedAt = i;
+      assert.ok(r.retryAfterSec >= 1);
+      break;
+    }
+  }
+  assert.equal(unauthBlockedAt, IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE + 1);
+
+  // Auth bucket must remain independent and allow far more than unauth
+  let authOk = 0;
+  for (let i = 0; i < IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE + 40; i++) {
+    const r = consumeImportRateLimit(IMPORT_RATE_LIMIT_AUTH_PER_MINUTE, authBucket);
+    if (r.ok) authOk += 1;
+  }
+  assert.equal(authOk, IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE + 40);
+  assert.ok(IMPORT_RATE_LIMIT_AUTH_PER_MINUTE > IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE * 10);
+});
+
+test("CLI retry helpers: Retry-After, backoff e status retryable", () => {
+  assert.equal(isRetryableImportStatus(429), true);
+  assert.equal(isRetryableImportStatus(502), true);
+  assert.equal(isRetryableImportStatus(503), true);
+  assert.equal(isRetryableImportStatus(504), true);
+  assert.equal(isRetryableImportStatus(400), false);
+  assert.equal(isRetryableImportStatus(401), false);
+  assert.equal(isRetryableImportStatus(500), false);
+
+  assert.equal(parseRetryAfterSec("12", {}), 12);
+  assert.equal(parseRetryAfterSec(null, { retryAfterSec: 7 }), 7);
+  const now = Date.UTC(2026, 11, 8, 22, 0, 0);
+  assert.equal(parseRetryAfterSec(new Date(now + 5_000).toUTCString(), {}, now), 5);
+  assert.equal(parseRetryAfterSec(null, {}), null);
+
+  assert.equal(computeImportBackoffMs(1, 3, { jitterMs: 0 }), 3000);
+  assert.equal(computeImportBackoffMs(1, null, { jitterMs: 0, baseMs: 1000 }), 1000);
+  assert.equal(computeImportBackoffMs(4, null, { jitterMs: 0, baseMs: 1000 }), 8000);
+  assert.equal(
+    computeImportBackoffMs(20, null, { jitterMs: 0, baseMs: 1000, maxMs: 30_000 }),
+    30_000
+  );
 });
 
 test("upsert import + ledger + skipFrom contínuo (PGlite)", async () => {
