@@ -17,6 +17,16 @@ import {
   type NormalizedImportMacro,
   type ParseXlsMacroStats,
 } from "../src/lib/xls-macro-import.ts";
+import {
+  IMPORT_CLI_API_MAX_ATTEMPTS,
+  IMPORT_CLI_BATCH_THROTTLE_MS,
+  computeImportBackoffMs,
+  isRetryableImportStatus,
+  parseRetryAfterSec,
+} from "../src/lib/import-cli-retry.ts";
+
+const BATCH_THROTTLE_MS = IMPORT_CLI_BATCH_THROTTLE_MS;
+const API_MAX_ATTEMPTS = IMPORT_CLI_API_MAX_ATTEMPTS;
 
 interface CliArgs {
   root: string;
@@ -41,13 +51,30 @@ interface FileReport {
   error?: string;
 }
 
+class ApiHttpError extends Error {
+  readonly status: number;
+  readonly retryAfterSec: number | null;
+  readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    opts: { status: number; retryAfterSec?: number | null; retryable: boolean }
+  ) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = opts.status;
+    this.retryAfterSec = opts.retryAfterSec ?? null;
+    this.retryable = opts.retryable;
+  }
+}
+
 function printHelp(): void {
   console.log(`Uso:
   npm run import:macros -- --root "/caminho/Macros" [--dry-run|--apply] [opções]
 
 Opções:
   --root PATH          Pasta raiz (varredura recursiva de .xls/.xlsx)
-  --base-url URL       Ex.: https://controle-jornada.apps.grok.bot
+  --base-url URL       Ex.: https://frota-truckscontrol.apps.grok.bot
   --secret ENV|VALOR   Secret Bearer (preferir env TC_IMPORT_SECRET)
   --dry-run            Só relatório (padrão)
   --apply              Envia lotes ao app
@@ -164,7 +191,11 @@ async function walkXlsFiles(root: string): Promise<string[]> {
   return out.sort();
 }
 
-async function apiJson(
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function apiJsonOnce(
   baseUrl: string,
   secret: string,
   method: "GET" | "POST",
@@ -183,16 +214,78 @@ async function apiJson(
   });
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
+  let jsonOk = true;
   try {
     parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   } catch {
+    jsonOk = false;
     parsed = { error: "resposta_nao_json", status: res.status };
   }
+
+  const retryAfterSec = parseRetryAfterSec(res.headers.get("retry-after"), parsed);
+
+  if (!jsonOk) {
+    throw new ApiHttpError(`resposta_nao_json (HTTP ${res.status})`, {
+      status: res.status || 502,
+      retryAfterSec,
+      retryable: true,
+    });
+  }
+
   if (!res.ok) {
     const err = typeof parsed.error === "string" ? parsed.error : `HTTP ${res.status}`;
-    throw new Error(err);
+    throw new ApiHttpError(err, {
+      status: res.status,
+      retryAfterSec,
+      retryable: isRetryableImportStatus(res.status),
+    });
   }
   return parsed;
+}
+
+async function apiJson(
+  baseUrl: string,
+  secret: string,
+  method: "GET" | "POST",
+  body?: unknown,
+  query?: string,
+  label = "api"
+): Promise<Record<string, unknown>> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= API_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await apiJsonOnce(baseUrl, secret, method, body, query);
+    } catch (err) {
+      lastErr = err;
+      const retryable =
+        err instanceof ApiHttpError
+          ? err.retryable
+          : err instanceof TypeError; // fetch network failures
+      if (!retryable || attempt >= API_MAX_ATTEMPTS) break;
+
+      const retryAfterSec = err instanceof ApiHttpError ? err.retryAfterSec : null;
+      const waitMs = computeImportBackoffMs(attempt, retryAfterSec);
+      const reason =
+        err instanceof ApiHttpError
+          ? `${err.message} (HTTP ${err.status})`
+          : err instanceof Error
+            ? err.message
+            : "erro_desconhecido";
+      console.warn(
+        JSON.stringify({
+          retry: true,
+          label,
+          attempt,
+          maxAttempts: API_MAX_ATTEMPTS,
+          waitMs,
+          retryAfterSec,
+          reason,
+        })
+      );
+      await sleep(waitMs);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 async function processFile(
@@ -219,7 +312,14 @@ async function processFile(
 
   try {
     if (args.apply && !args.force) {
-      const st = await apiJson(args.baseUrl, args.secret, "GET", undefined, `sha256=${sha256}`);
+      const st = await apiJson(
+        args.baseUrl,
+        args.secret,
+        "GET",
+        undefined,
+        `sha256=${sha256}`,
+        `ledger:${relativePath}`
+      );
       const file = st.file as { status?: string } | null;
       if (file && file.status === "done") {
         return { ...base, status: "skipped_ledger" };
@@ -244,34 +344,54 @@ async function processFile(
     let inserted = 0;
     let skipped = stats.rowsSkippedOverlap + stats.internalDuplicates + stats.rowsSkippedInvalid;
     const missing = new Set<string>();
+    const chunks = chunkItems(items, args.batchSize);
 
-    for (const chunk of chunkItems(items, args.batchSize)) {
-      const res = await apiJson(args.baseUrl, args.secret, "POST", {
-        action: "upsert",
-        rows: chunk satisfies NormalizedImportMacro[],
-      });
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
+      // Se um lote falhar, NÃO chama commit_file — arquivo não entra no ledger.
+      const res = await apiJson(
+        args.baseUrl,
+        args.secret,
+        "POST",
+        {
+          action: "upsert",
+          rows: chunk satisfies NormalizedImportMacro[],
+        },
+        undefined,
+        `upsert:${relativePath}:batch ${i + 1}/${chunks.length}`
+      );
       inserted += Number(res.inserted ?? 0);
       skipped += Number(res.skipped ?? 0);
       const mp = Array.isArray(res.missingPlates) ? res.missingPlates : [];
       for (const p of mp) if (typeof p === "string") missing.add(p);
+      if (i < chunks.length - 1 && BATCH_THROTTLE_MS > 0) {
+        await sleep(BATCH_THROTTLE_MS);
+      }
     }
 
-    await apiJson(args.baseUrl, args.secret, "POST", {
-      action: "commit_file",
-      file: {
-        sha256,
-        relativePath,
-        byteSize,
-        placa: stats.plates[0] ?? null,
-        rowsTotal: stats.rowsTotal,
-        rowsMacros: stats.rowsMacro,
-        periodStartIso: stats.periodStartIso,
-        periodEndIso: stats.periodEndIso,
+    await apiJson(
+      args.baseUrl,
+      args.secret,
+      "POST",
+      {
+        action: "commit_file",
+        file: {
+          sha256,
+          relativePath,
+          byteSize,
+          placa: stats.plates[0] ?? null,
+          rowsTotal: stats.rowsTotal,
+          rowsMacros: stats.rowsMacro,
+          periodStartIso: stats.periodStartIso,
+          periodEndIso: stats.periodEndIso,
+        },
+        rowsInserted: inserted,
+        rowsSkipped: skipped,
+        plates: stats.plates,
       },
-      rowsInserted: inserted,
-      rowsSkipped: skipped,
-      plates: stats.plates,
-    });
+      undefined,
+      `commit:${relativePath}`
+    );
 
     return {
       ...base,
@@ -287,6 +407,16 @@ async function processFile(
       error: err instanceof Error ? err.message : "erro_desconhecido",
     };
   }
+}
+
+function buildRerunCommand(args: CliArgs, root: string): string {
+  const parts = ["npm run import:macros --", `--root "${root}"`];
+  if (args.month) parts.push(`--month ${args.month}`);
+  parts.push("--apply");
+  if (args.force) parts.push("--force");
+  if (args.skipFromIso) parts.push(`--skip-from ${args.skipFromIso}`);
+  if (args.batchSize !== IMPORT_BATCH_MAX_ROWS) parts.push(`--batch-size ${args.batchSize}`);
+  return parts.join(" ");
 }
 
 async function main(): Promise<void> {
@@ -312,6 +442,8 @@ async function main(): Promise<void> {
         root,
         filesMatched: files.length,
         monthFilter: args.month,
+        batchThrottleMs: args.apply ? BATCH_THROTTLE_MS : 0,
+        apiMaxAttempts: API_MAX_ATTEMPTS,
       },
       null,
       2
@@ -322,7 +454,7 @@ async function main(): Promise<void> {
   if (args.apply || args.baseUrl) {
     if (args.baseUrl && args.secret) {
       try {
-        const st = await apiJson(args.baseUrl, args.secret, "GET");
+        const st = await apiJson(args.baseUrl, args.secret, "GET", undefined, undefined, "bootstrap");
         if (!skipFromIso && typeof st.skipFromIso === "string") skipFromIso = st.skipFromIso;
         console.log(JSON.stringify({ skipFromIso: skipFromIso ?? null }, null, 2));
       } catch (err) {
@@ -365,24 +497,37 @@ async function main(): Promise<void> {
     );
   }
 
+  const failedFiles = reports.filter((r) => r.status === "error");
   const summary = {
     files: reports.length,
     dryRun: reports.filter((r) => r.status === "dry_run").length,
     imported: reports.filter((r) => r.status === "imported").length,
     skippedLedger: reports.filter((r) => r.status === "skipped_ledger").length,
-    errors: reports.filter((r) => r.status === "error").length,
+    errors: failedFiles.length,
     plates: Array.from(new Set(reports.flatMap((r) => r.stats?.plates ?? []))).sort(),
     macrosAccepted: reports.reduce((a, r) => a + (r.stats?.rowsAccepted ?? 0), 0),
     macrosInserted: reports.reduce((a, r) => a + r.inserted, 0),
     skippedOverlap: reports.reduce((a, r) => a + (r.stats?.rowsSkippedOverlap ?? 0), 0),
     internalDuplicates: reports.reduce((a, r) => a + (r.stats?.internalDuplicates ?? 0), 0),
-    errorMessages: reports.filter((r) => r.error).map((r) => ({ file: r.relativePath, error: r.error })),
+    errorMessages: failedFiles.map((r) => ({ file: r.relativePath, error: r.error })),
+    failedFiles: failedFiles.map((r) => r.relativePath),
   };
 
   console.log("--- RESUMO ---");
   console.log(JSON.stringify(summary, null, 2));
 
-  if (summary.errors > 0) process.exit(1);
+  if (failedFiles.length > 0) {
+    console.log("--- ARQUIVOS QUE AINDA FALHARAM ---");
+    for (const f of failedFiles) {
+      console.log(`- ${f.relativePath}: ${f.error ?? "erro"}`);
+    }
+    console.log("--- REEXECUTAR (arquivos já no ledger são pulados; só os que falharam entram de novo) ---");
+    console.log(buildRerunCommand(args, root));
+    console.log(
+      "Garanta TC_IMPORT_BASE_URL e TC_IMPORT_SECRET (ou TC_CRON_SECRET) na mesma janela do terminal."
+    );
+    process.exit(1);
+  }
 }
 
 main().catch((err) => {

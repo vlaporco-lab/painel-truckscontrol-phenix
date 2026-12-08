@@ -9,7 +9,15 @@ export const SYNTHETIC_MID_SPAN = 900_000_000_000_000;
 export const IMPORT_SOURCE = "xls_import";
 export const IMPORT_BATCH_MAX_ROWS = 250;
 export const IMPORT_MAX_BODY_BYTES = 1_500_000;
-export const IMPORT_RATE_LIMIT_PER_MINUTE = 40;
+/** Limite baixo para tentativas sem Bearer válido (anti brute-force). */
+export const IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE = 20;
+/**
+ * Limite alto para Bearer de import autenticado (CLI histórico).
+ * Defesa em profundidade; o CLI também faz throttle + retry.
+ */
+export const IMPORT_RATE_LIMIT_AUTH_PER_MINUTE = 1200;
+/** @deprecated Use IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE / IMPORT_RATE_LIMIT_AUTH_PER_MINUTE */
+export const IMPORT_RATE_LIMIT_PER_MINUTE = IMPORT_RATE_LIMIT_UNAUTH_PER_MINUTE;
 
 export interface XlsMacroRawRow {
   placa: unknown;

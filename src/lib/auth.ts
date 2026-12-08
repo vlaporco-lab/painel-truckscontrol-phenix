@@ -653,21 +653,27 @@ export function verifyImportBearer(request: Request): boolean {
 }
 
 const importRateState = globalThis as unknown as {
-  __tcImportRate?: { windowStartMs: number; count: number };
+  __tcImportRateBuckets?: Record<string, { windowStartMs: number; count: number }>;
 };
 
-/** Simple process-local rate limit for import API (defense in depth on serverless). */
+/**
+ * Simple process-local rate limit for import API (defense in depth on serverless).
+ * Use separate `bucket` keys for authenticated vs unauthenticated traffic.
+ */
 export function consumeImportRateLimit(
-  limitPerMinute = 40
+  limitPerMinute = 40,
+  bucket = "default"
 ): { ok: true } | { ok: false; retryAfterSec: number } {
   const now = Date.now();
-  const state = importRateState.__tcImportRate ?? { windowStartMs: now, count: 0 };
+  const buckets = importRateState.__tcImportRateBuckets ?? {};
+  const state = buckets[bucket] ?? { windowStartMs: now, count: 0 };
   if (now - state.windowStartMs >= 60_000) {
     state.windowStartMs = now;
     state.count = 0;
   }
   state.count += 1;
-  importRateState.__tcImportRate = state;
+  buckets[bucket] = state;
+  importRateState.__tcImportRateBuckets = buckets;
   if (state.count > limitPerMinute) {
     const retryAfterSec = Math.max(1, Math.ceil((60_000 - (now - state.windowStartMs)) / 1000));
     return { ok: false, retryAfterSec };
