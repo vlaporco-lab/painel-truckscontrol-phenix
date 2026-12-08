@@ -17,23 +17,18 @@ jobs:
           IMPORT_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/import/history
         run: |
           set -euo pipefail
-          SECRET="${TC_IMPORT_SECRET:-}"
-          if [ -z "${SECRET}" ]; then
-            SECRET="${TC_CRON_SECRET:-}"
-          fi
-          if [ -z "${SECRET}" ]; then
+          if [ -n "${TC_IMPORT_SECRET:-}" ]; then
+            export BEARER_SECRET="${TC_IMPORT_SECRET}"
+          elif [ -n "${TC_CRON_SECRET:-}" ]; then
+            export BEARER_SECRET="${TC_CRON_SECRET}"
+          else
             echo "Erro: nenhum secret Bearer configurado no repositório." >&2
             exit 1
           fi
-          # Never print secret. Only status histogram.
+          unset TC_CRON_SECRET TC_IMPORT_SECRET
           python3 - <<'PY'
           import collections, json, os, urllib.request, urllib.error
-          secret = os.environ["SECRET"] if False else None
-          PY
-          export BEARER_SECRET="$SECRET"
-          unset TC_CRON_SECRET TC_IMPORT_SECRET SECRET
-          python3 - <<'PY'
-          import collections, json, os, urllib.request, urllib.error
+
           secret = os.environ.pop("BEARER_SECRET")
           url = os.environ["IMPORT_ENDPOINT"]
           counts = collections.Counter()
@@ -65,7 +60,6 @@ jobs:
                       "status": code,
                       "body_prefix": raw.decode("utf-8", "replace")[:120],
                   }
-          # erase secret from memory as best-effort
           secret = None
           out = {
               "kind": "auth_bearer_burst",
