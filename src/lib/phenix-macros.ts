@@ -61,13 +61,43 @@ const BY_TFR_ID = new Map<number, JourneyFunction>(
   PHENIX_17_MACROS.map((m) => [m.tfrId, m.funcaoJornada])
 );
 
-function normalizeMacroName(raw: string): string {
+export function normalizeMacroName(raw: string): string {
   return raw
     .trim()
     .toUpperCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\s+/g, " ");
+}
+
+const MACROS_BY_NAME_LEN = [...PHENIX_17_MACROS].sort(
+  (a, b) => normalizeMacroName(b.nm).length - normalizeMacroName(a.nm).length
+);
+
+/**
+ * Maps free-text macro titles from portal XLS exports onto the official Phenix 17 tfrId.
+ * Longer names win first so "FIM CARREGAMENTO" is not stolen by "CARREGAMENTO".
+ */
+export function resolveTfrIdFromMacroName(macroName: string | null | undefined): number | null {
+  if (!macroName) return null;
+  const norm = normalizeMacroName(macroName);
+  if (!norm) return null;
+
+  if (norm.startsWith("MENSAGEM LIVRE") || norm.startsWith("TEXTO LIVRE")) {
+    return 1533259; // TEXTO LIVRE
+  }
+  if (norm.startsWith("FIM DE CARREGAMENTO") || norm.startsWith("FIM CARREGAMENTO")) {
+    return 1533263; // FIM CARREGAMENTO
+  }
+  if (norm.startsWith("FIM DE DESCARREGAMENTO") || norm.startsWith("FIM DESCARREGAMENTO")) {
+    return 1533266;
+  }
+
+  for (const m of MACROS_BY_NAME_LEN) {
+    const nm = normalizeMacroName(m.nm);
+    if (norm.startsWith(nm)) return m.tfrId;
+  }
+  return null;
 }
 
 /**

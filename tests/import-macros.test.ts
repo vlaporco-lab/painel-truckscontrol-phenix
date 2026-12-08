@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildMacroDedupeKey,
+  cellToBrtIso,
+  excelSerialToBrtIso,
+  isSyntheticMid,
+  normalizeXlsMacroRows,
+  parseLocationParts,
+  syntheticMidFromDedupeKey,
+  SYNTHETIC_MID_BASE,
+  type XlsMacroRawRow,
+} from "../src/lib/xls-macro-import.ts";
+import { resolveTfrIdFromMacroName } from "../src/lib/phenix-macros.ts";
+import { normalizeSinglePlate } from "../src/lib/plate-utils.ts";
+import {
+  getContinuousCollectionSkipFromIso,
+  markImportFileDone,
+  upsertImportedMacrosBatch,
+} from "../src/lib/import-service.ts";
+import { sql } from "../src/lib/db.ts";
+import { timingSafeEqualsSecret, verifyImportBearer, consumeImportRateLimit } from "../src/lib/auth.ts";
+
+function macroRow(partial: Partial<XlsMacroRawRow> & { descricao: string; data: number }): XlsMacroRawRow {
+  return {
+    placa: "AQU0A38",
+    sentido: "Veículo -> Central",
+    data: partial.data,
+    hora: partial.data,
+    localizacao: "SP - BOTUCATU - Próx. Teste",
+    descricao: partial.descricao,
+    velocidade: null,
+    hodometro: 501169,
+    tipoMensagem: "Macro",
+    log: "NÃO",
+    latitude: "-22,9272",
+    longitude: "-48,4666",
+    ...partial,
+  };
+}
+
+function excelSerialFor(y: number, m: number, d: number, h = 0, mi = 0, s = 0): number {
+  const epoch = Date.UTC(1899, 11, 30);
+  return (Date.UTC(y, m - 1, d, h, mi, s) - epoch) / 86_400_000;
+}
+
+test("excelSerialToBrtIso e cellToBrtIso preservam relógio civil com -03:00", () => {
+  const iso = cellToBrtIso("03/11/2026 06:35:02");
+  assert.equal(iso, "2026-11-03T06:35:02-03:00");
+
+  const fromDate = cellToBrtIso(new Date(Date.UTC(2026, 10, 30, 16, 32, 38)));
+  assert.equal(fromDate, "2026-11-30T16:32:38-03:00");
+
+  const serial = excelSerialToBrtIso(excelSerialFor(2026, 11, 30, 16, 32, 38));
+  assert.equal(serial, "2026-11-30T16:32:38-03:00");
+});
+
+test("parseLocationParts e placa composta (1ª placa)", () => {
+  const loc = parseLocationParts("SP - BOTUCATU - Próx. Avenida X");
+  assert.equal(loc.uf, "SP");
+  assert.equal(loc.mun, "BOTUCATU");
+  assert.ok(loc.rua?.includes("Avenida"));
+
+  assert.equal(normalizeSinglePlate("AQU0A38 + XYZ9K88"), "AQU0A38");
+});
+
+test("resolveTfrIdFromMacroName cobre catálogo Phenix 17 e mensagens livres", () => {
+  assert.equal(resolveTfrIdFromMacroName("INICIO DE VIAGEM DESTINO:BOT"), 1533260);
+  assert.equal(resolveTfrIdFromMacroName("REINICIO DE VIAGEM DESTINO:AREIOPOLIS"), 1533267);
+  assert.equal(resolveTfrIdFromMacroName("DESCARREGAMENTO ENTRAR"), 1533265);
+  assert.equal(resolveTfrIdFromMacroName("FIM CARREGAMENTO KM:1"), 1533263);
+  assert.equal(resolveTfrIdFromMacroName("MENSAGEM LIVRE: TUDO CERTO"), 1533259);
+  assert.equal(resolveTfrIdFromMacroName("PARADA PARA ALIMENTACAO"), 1533270);
+});
+
+test("m_id sintético estável na faixa reservada e dedupe composto", () => {
+  const key = buildMacroDedupeKey({
+    placa: "AQU0A38",
+    dtIso: "2026-11-03T06:35:02-03:00",
+    dMac: "INICIO DE VIAGEM",
+    sentido: "Veículo -> Central",
+  });
+  const mid = syntheticMidFromDedupeKey(key);
+  assert.equal(syntheticMidFromDedupeKey(key), mid);
+  assert.ok(isSyntheticMid(mid));
+  assert.ok(BigInt(mid) >= BigInt(SYNTHETIC_MID_BASE));
+  assert.equal(isSyntheticMid("190660822430"), false);
+});
+
+test("normalizeXlsMacroRows: só Macro, overlap, duplicatas internas, placa composta", () => {
+  const serial = excelSerialFor(2026, 11, 3, 6, 35, 2);
+  const rows: XlsMacroRawRow[] = [
+    macroRow({ data: serial, descricao: "INICIO DE VIAGEM", placa: "AQU0A38 + ABC1D23" }),
+    macroRow({ data: serial, descricao: "INICIO DE VIAGEM", placa: "AQU0A38" }), // dup interna
+    macroRow({
+      data: serial + 1,
+      descricao: "FIM DE VIAGEM",
+      tipoMensagem: "Status",
+    }),
+    macroRow({
+      data: excelSerialFor(2026, 11, 30, 16, 0, 0),
+      descricao: "FIM DE TRAJETO",
+    }),
+  ];
+
+  const { items, stats } = normalizeXlsMacroRows(rows, {
+    skipFromIso: "2026-11-30T14:50:00-03:00",
+  });
+
+  assert.equal(stats.rowsMacro, 3);
+  assert.equal(stats.internalDuplicates, 1);
+  assert.equal(stats.rowsSkippedOverlap, 1);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.placa, "AQU0A38");
+  assert.equal(items[0]!.tfrId, 1533260);
+  assert.equal(items[0]!.uf, "SP");
+});
+
+test("verifyImportBearer timing-safe e rate limit básico", () => {
+  process.env.TC_IMPORT_SECRET = "import-test-secret-xyz";
+  const okReq = new Request("http://localhost/api/import/history", {
+    headers: { authorization: "Bearer import-test-secret-xyz" },
+  });
+  const badReq = new Request("http://localhost/api/import/history", {
+    headers: { authorization: "Bearer wrong-secret" },
+  });
+  assert.equal(verifyImportBearer(okReq), true);
+  assert.equal(verifyImportBearer(badReq), false);
+  assert.equal(timingSafeEqualsSecret("a", "a"), true);
+
+  // Rate limit should eventually trip
+  let blocked = false;
+  for (let i = 0; i < 50; i++) {
+    const r = consumeImportRateLimit(5);
+    if (!r.ok) {
+      blocked = true;
+      break;
+    }
+  }
+  assert.equal(blocked, true);
+  delete process.env.TC_IMPORT_SECRET;
+});
+
+test("upsert import + ledger + skipFrom contínuo (PGlite)", async () => {
+  await sql(
+    `INSERT INTO tc_vehicles (vei_id, placa, status_espelhamento)
+     VALUES (86196001, 'IMP1A01', 'ativo')
+     ON CONFLICT (vei_id) DO UPDATE SET placa = EXCLUDED.placa`
+  );
+
+  // Simulate CB message already collected
+  await sql(
+    `INSERT INTO tc_messages (
+       m_id, vei_id, dt, tp_msg, evt54, evt59, m_log, evt_json, source
+     ) VALUES (
+       190660822431, 86196001, '2026-11-30T14:50:02-03:00', 3, FALSE, FALSE, FALSE, '{}'::jsonb, 'cb'
+     )
+     ON CONFLICT (m_id) DO NOTHING`
+  );
+
+  const skipFrom = await getContinuousCollectionSkipFromIso();
+  assert.ok(skipFrom);
+
+  const key = buildMacroDedupeKey({
+    placa: "IMP1A01",
+    dtIso: "2026-11-10T08:00:00-03:00",
+    dMac: "INICIO DE VIAGEM",
+    sentido: "Veículo -> Central",
+  });
+  const item = {
+    dedupeKey: key,
+    mId: syntheticMidFromDedupeKey(key),
+    placa: "IMP1A01",
+    dtIso: "2026-11-10T08:00:00-03:00",
+    dMac: "INICIO DE VIAGEM",
+    tfrId: 1533260,
+    sentido: "Veículo -> Central",
+    lat: -22.9,
+    lon: -48.4,
+    mun: "BOTUCATU",
+    uf: "SP",
+    rua: "Rua Teste",
+    odm: 1000,
+    mLog: false,
+  };
+
+  const first = await upsertImportedMacrosBatch([item]);
+  assert.equal(first.inserted, 1);
+  const second = await upsertImportedMacrosBatch([item]);
+  assert.equal(second.inserted, 0);
+
+  await markImportFileDone(
+    {
+      sha256: "a".repeat(64),
+      relativePath: "11.2026 - teste - IMP1A01.xls",
+      byteSize: 1234,
+      placa: "IMP1A01",
+      rowsTotal: 10,
+      rowsMacros: 1,
+      periodStartIso: "2026-11-10T08:00:00-03:00",
+      periodEndIso: "2026-11-10T08:00:00-03:00",
+    },
+    { rowsInserted: 1, rowsSkipped: 0 }
+  );
+
+  const ledger = await sql<{ c: string }>(
+    `SELECT COUNT(*)::text AS c FROM tc_import_files WHERE file_sha256 = $1`,
+    ["a".repeat(64)]
+  );
+  assert.equal(ledger[0]?.c, "1");
+
+  const stored = await sql<{ source: string; dedupe_key: string | null }>(
+    `SELECT source, dedupe_key FROM tc_messages WHERE m_id = $1::bigint`,
+    [item.mId]
+  );
+  assert.equal(stored[0]?.source, "xls_import");
+  assert.equal(stored[0]?.dedupe_key, key);
+});

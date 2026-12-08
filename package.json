@@ -7,7 +7,8 @@
     "build": "next build && node scripts/migrate.mjs",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --import ./tests/ts-loader.mjs --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --import ./tests/ts-loader.mjs --test tests/*.test.ts",
+    "import:macros": "node --experimental-strip-types --import ./tests/ts-loader.mjs scripts/import-macros-historicas.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.2.17",
@@ -17,7 +18,8 @@
     "next": "^15.3.3",
     "pg": "^8.14.1",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.1.8",
@@ -25,6 +27,7 @@
     "@types/pg": "^8.11.14",
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
+    "@types/xlsx": "^0.0.35",
     "tailwindcss": "^4.1.8",
     "typescript": "^5.8.3"
   }
