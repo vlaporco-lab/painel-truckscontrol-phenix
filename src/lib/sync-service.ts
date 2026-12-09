@@ -22,6 +22,7 @@ import {
   type ParsedTcVehicle,
 } from "./truckscontrol";
 import { formatIsoBrt } from "./date-brt";
+import { IMPORT_SOURCE, SYNTHETIC_MID_BASE } from "./xls-macro-import";
 import type { DataMode } from "./types";
 
 const SYNC_LOCK_ID = 7272901;
@@ -622,12 +623,27 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
         async (state) => {
           const stateMid = Number(state?.ultimo_mid ?? "1") || 1;
           let lastMid = stateMid;
+          // Never seed the CB cursor from XLS synthetic m_ids (8e15+): that would
+          // skip the entire live TrucksControl stream (mId ~1e11) forever.
+          if (lastMid >= SYNTHETIC_MID_BASE) {
+            lastMid = 1;
+          }
           if (lastMid <= 1) {
             const maxRow = await sql<{ max_mid: string | null }>(
-              "SELECT MAX(m_id)::text AS max_mid FROM tc_messages"
+              `SELECT MAX(m_id)::text AS max_mid
+               FROM tc_messages
+               WHERE m_id < $1::bigint
+                  OR COALESCE(source, 'cb') <> $2`,
+              [String(SYNTHETIC_MID_BASE), IMPORT_SOURCE]
             );
             const existingMax = Number(maxRow[0]?.max_mid ?? "1") || 1;
-            if (existingMax > lastMid) lastMid = existingMax;
+            if (
+              existingMax > lastMid &&
+              existingMax < SYNTHETIC_MID_BASE &&
+              Number.isSafeInteger(existingMax)
+            ) {
+              lastMid = existingMax;
+            }
           }
           const { items, maxMid, durationMs } = await fetchMessagesCB(lastMid);
 

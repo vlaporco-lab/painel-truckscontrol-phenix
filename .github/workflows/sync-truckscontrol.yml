@@ -66,3 +66,61 @@ jobs:
           }
           print("Sync summary:", json.dumps(summary, ensure_ascii=False))
           PY
+
+      - name: Plate coverage diagnostic (TOT sample)
+        env:
+          TC_CRON_SECRET: ${{ secrets.TC_CRON_SECRET }}
+          DIAG_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/diagnostics/plate-coverage
+        run: |
+          set -euo pipefail
+          if [ -z "${TC_CRON_SECRET}" ]; then
+            echo "Erro: secret TC_CRON_SECRET não configurado." >&2
+            exit 1
+          fi
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+          QS="plates=TOT2019,TOT2020,TOT2026&start=2026-12-01T00:00:00-03:00&end=2026-12-09T23:59:59-03:00"
+          HTTP_CODE="$(
+            curl -sS -o "${BODY_FILE}" -w "%{http_code}" \
+              --max-time 65 \
+              -H "Authorization: Bearer ${TC_CRON_SECRET}" \
+              -H "Accept: application/json" \
+              "${DIAG_ENDPOINT}?${QS}"
+          )"
+          echo "Coverage HTTP status: ${HTTP_CODE}"
+          if [ "${HTTP_CODE}" -eq 404 ]; then
+            echo "Diagnóstico ainda não publicado no app (404). Sync acima permanece válido."
+            exit 0
+          fi
+          if [ "${HTTP_CODE}" -ne 200 ]; then
+            echo "Falha no diagnóstico de cobertura (HTTP ${HTTP_CODE})." >&2
+            exit 1
+          fi
+          python3 - "${BODY_FILE}" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          fleet = data.get("fleet") or {}
+          print("Fleet freshness:", json.dumps({
+              "activeVehicles": fleet.get("activeVehicles"),
+              "vehiclesWithMsgSinceDec2": fleet.get("vehiclesWithMsgSinceDec2"),
+              "oldestMessageIso": fleet.get("oldestMessageIso"),
+              "newestMessageIso": fleet.get("newestMessageIso"),
+              "cbLastStatus": fleet.get("cbLastStatus"),
+              "cbLastRecordCount": fleet.get("cbLastRecordCount"),
+          }, ensure_ascii=False))
+          for p in data.get("plates") or []:
+              print("Plate:", json.dumps({
+                  "plate": p.get("plate"),
+                  "found": p.get("found"),
+                  "statuses": p.get("statuses"),
+                  "eqp": p.get("eqp"),
+                  "tMac": p.get("tMac"),
+                  "totalMessages": p.get("totalMessages"),
+                  "minDtIso": p.get("minDtIso"),
+                  "maxDtIso": p.get("maxDtIso"),
+                  "byDay": [
+                      {"day": d.get("dayBrt"), "total": d.get("total"), "macros": d.get("macros"), "positions": d.get("positions")}
+                      for d in (p.get("byDay") or [])
+                  ],
+              }, ensure_ascii=False))
+          PY
