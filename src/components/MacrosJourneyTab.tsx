@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ClipboardList,
   Clock,
@@ -64,6 +64,9 @@ export function MacrosJourneyTab({
   const [viewMode, setViewMode] = useState<"feed" | "by_vehicle">("feed");
 
   const [data, setData] = useState<MacrosJourneyResponse | null>(null);
+  const [baselineDistribution, setBaselineDistribution] = useState<
+    MacrosJourneyResponse["stateDistribution"] | null
+  >(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -72,12 +75,22 @@ export function MacrosJourneyTab({
   const presetRef = useRef(preset);
   const startLocalRef = useRef(startLocal);
   const endLocalRef = useRef(endLocal);
+  const plateFilterRef = useRef(plateFilter);
+  const driverFilterRef = useRef(driverFilter);
+  const funcFilterRef = useRef(funcFilter);
+  const skipNextPlateDriverDebounceRef = useRef(false);
+  const plateDriverReadyRef = useRef(false);
+  const funcReadyRef = useRef(false);
   presetRef.current = preset;
   startLocalRef.current = startLocal;
   endLocalRef.current = endLocal;
+  plateFilterRef.current = plateFilter;
+  driverFilterRef.current = driverFilter;
+  funcFilterRef.current = funcFilter;
 
   useEffect(() => {
     if (initialPlateFilter) {
+      skipNextPlateDriverDebounceRef.current = true;
       setPlateFilter(initialPlateFilter);
       onConsumeInitialPlate();
     }
@@ -106,6 +119,15 @@ export function MacrosJourneyTab({
       }
       try {
         const qs = new URLSearchParams({ start: startIso, end: endIso });
+        const plate = plateFilterRef.current.trim();
+        const driver = driverFilterRef.current.trim();
+        const funcao = funcFilterRef.current.trim() || "all";
+        if (plate) qs.set("placa", plate);
+        if (driver) qs.set("driver", driver);
+        // "Sem macro no período" é estado derivado da visão por placa — não há evento SQL.
+        if (funcao && funcao !== "all" && funcao !== "Sem macro no período") {
+          qs.set("funcao", funcao);
+        }
         const res = await fetch(`/api/macros?${qs.toString()}`, { cache: "no-store" });
         if (res.status === 401) {
           window.location.reload();
@@ -119,6 +141,10 @@ export function MacrosJourneyTab({
           return;
         }
         setData(json);
+        // Baseline da distribuição: resposta sem filtro de função de jornada.
+        if (funcao === "all" || funcao === "Sem macro no período") {
+          setBaselineDistribution(json.stateDistribution);
+        }
         onModeDetected(json.mode);
         onUpdated(json.generatedAtIso);
       } catch {
@@ -140,6 +166,32 @@ export function MacrosJourneyTab({
   useEffect(() => {
     void fetchMacros(initialRange.current.startLocal, initialRange.current.endLocal);
   }, [fetchMacros]);
+
+  // Placa/motorista: refetch no servidor com debounce (pula a 1ª montagem).
+  useEffect(() => {
+    if (!plateDriverReadyRef.current) {
+      plateDriverReadyRef.current = true;
+      return;
+    }
+    if (skipNextPlateDriverDebounceRef.current) {
+      skipNextPlateDriverDebounceRef.current = false;
+      void fetchMacros();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void fetchMacros();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [plateFilter, driverFilter, fetchMacros]);
+
+  // Função de jornada: refetch imediato no servidor (pula a 1ª montagem).
+  useEffect(() => {
+    if (!funcReadyRef.current) {
+      funcReadyRef.current = true;
+      return;
+    }
+    void fetchMacros();
+  }, [funcFilter, fetchMacros]);
 
   useEffect(() => {
     if (refreshTick !== lastHandledTickRef.current) {
@@ -166,45 +218,19 @@ export function MacrosJourneyTab({
     void fetchMacros(r.startLocal, r.endLocal);
   };
 
-  const filteredFeed = useMemo(() => {
-    const items = data?.feed ?? [];
-    const pq = plateFilter.trim().toLowerCase();
-    const dq = driverFilter.trim().toLowerCase();
-
-    return items.filter((item) => {
-      if (pq && !item.placa.toLowerCase().includes(pq)) return false;
-      if (dq && !(item.motNome ?? "").toLowerCase().includes(dq)) return false;
-      if (funcFilter !== "all") {
-        if (funcFilter === "troca_motorista") {
-          if (item.kind !== "troca_motorista") return false;
-        } else if (item.funcaoJornada !== funcFilter) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [data, plateFilter, driverFilter, funcFilter]);
-
-  const filteredVehicles = useMemo(() => {
-    const items = data?.byVehicle ?? [];
-    const pq = plateFilter.trim().toLowerCase();
-    const dq = driverFilter.trim().toLowerCase();
-
-    return items.filter((v) => {
-      if (pq && !v.placa.toLowerCase().includes(pq)) return false;
-      if (dq && !(v.motAtual ?? "").toLowerCase().includes(dq)) return false;
-      if (funcFilter !== "all" && funcFilter !== "troca_motorista" && v.currentFunction !== funcFilter) {
-        return false;
-      }
-      return true;
-    });
-  }, [data, plateFilter, driverFilter, funcFilter]);
+  const distribution = baselineDistribution ?? data?.stateDistribution ?? [];
+  const filteredFeed =
+    funcFilter === "Sem macro no período" ? [] : (data?.feed ?? []);
+  const filteredVehicles =
+    funcFilter === "Sem macro no período"
+      ? (data?.byVehicle ?? []).filter((v) => v.currentFunction === "Sem macro no período")
+      : (data?.byVehicle ?? []);
 
   return (
     <div className="space-y-4">
       {/* Distribuição de Estados Atuais de Jornada */}
       <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-8">
-        {(data?.stateDistribution ?? []).map((item) => {
+        {distribution.map((item) => {
           const isSelected = funcFilter === item.funcao;
           return (
             <button
@@ -348,6 +374,15 @@ export function MacrosJourneyTab({
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
           {error}
+        </div>
+      )}
+
+      {data?.truncated && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+          O período selecionado excedeu o limite de{" "}
+          <strong>{(data.rowLimit ?? 1000).toLocaleString("pt-BR")} eventos</strong> por consulta.
+          O feed e a visão por placa estão parciais — refine placa, motorista, função ou a janela de
+          datas.
         </div>
       )}
 

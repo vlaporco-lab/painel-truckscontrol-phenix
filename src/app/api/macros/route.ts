@@ -8,6 +8,12 @@ import {
   validateQueryDateRange,
 } from "@/lib/date-brt";
 import {
+  buildMacrosFeedWhere,
+  buildMacrosVehicleWhere,
+  parseMacrosFeedFilters,
+  shouldRestrictByVehicleToFeedActivity,
+} from "@/lib/macros-feed-filters";
+import {
   ALL_JOURNEY_FUNCTIONS,
   decodeDMac,
   resolveJourneyFunction,
@@ -58,18 +64,31 @@ export async function GET(request: Request) {
       return jsonNoStore({ error: range.error }, { status: 400 });
     }
     const { startDate, endDate } = range;
+    const filters = parseMacrosFeedFilters(searchParams);
 
     const mode = await ensureDataReady();
     if (mode === "live") {
       await syncIfNeeded({ timeBudgetMs: 24_000 }).catch(() => null);
     }
 
+    const feedWhere = buildMacrosFeedWhere(filters);
+    const feedParams: unknown[] = [
+      startDate.toISOString(),
+      endDate.toISOString(),
+      ...feedWhere.params,
+    ];
+    feedParams.push(MAX_MACRO_FEED_ROWS + 1);
+    const feedLimitIdx = feedParams.length;
+
+    const vehicleWhere = buildMacrosVehicleWhere(filters);
+
     const [vehicles, rawMacroRows] = await Promise.all([
       sql<{ vei_id: string; placa: string; mot_atual: string | null }>(
         `SELECT vei_id::text, placa, mot_atual
          FROM tc_vehicles
-         WHERE status_espelhamento = 'ativo'
-         ORDER BY placa ASC`
+         WHERE ${vehicleWhere.parts.join(" AND ")}
+         ORDER BY placa ASC`,
+        vehicleWhere.params
       ),
       sql<MacroDbRow>(
         `SELECT
@@ -91,13 +110,10 @@ export async function GET(request: Request) {
          FROM tc_messages m
          INNER JOIN tc_vehicles v ON v.vei_id = m.vei_id
          LEFT JOIN tc_macro_items mi ON mi.tfr_id = m.tfr_id
-         WHERE v.status_espelhamento = 'ativo'
-           AND (m.tp_msg = 3 OR m.evt59 = TRUE)
-           AND m.dt >= $1::timestamptz
-           AND m.dt <= $2::timestamptz
+         WHERE ${feedWhere.parts.join(" AND ")}
          ORDER BY m.dt DESC
-         LIMIT $3`,
-        [startDate.toISOString(), endDate.toISOString(), MAX_MACRO_FEED_ROWS + 1]
+         LIMIT $${feedLimitIdx}`,
+        feedParams
       ),
     ]);
 
@@ -137,26 +153,66 @@ export async function GET(request: Request) {
 
     const nowMs = Date.now();
     const byVehicleMap = new Map<number, VehicleJourneySummary>();
-    for (const v of vehicles) {
-      byVehicleMap.set(Number(v.vei_id), {
-        veiId: Number(v.vei_id),
-        placa: v.placa,
-        motAtual: v.mot_atual,
-        currentFunction: "Sem macro no período",
-        currentMacroName: null,
-        lastMacroAtIso: null,
-        minutesInCurrentState: null,
-        macrosCount: 0,
-        driverChangesCount: 0,
-        mun: null,
-        uf: null,
-      });
+    const restrictToFeed = shouldRestrictByVehicleToFeedActivity(filters);
+
+    if (!restrictToFeed) {
+      for (const v of vehicles) {
+        byVehicleMap.set(Number(v.vei_id), {
+          veiId: Number(v.vei_id),
+          placa: v.placa,
+          motAtual: v.mot_atual,
+          currentFunction: "Sem macro no período",
+          currentMacroName: null,
+          lastMacroAtIso: null,
+          minutesInCurrentState: null,
+          macrosCount: 0,
+          driverChangesCount: 0,
+          mun: null,
+          uf: null,
+        });
+      }
+    } else {
+      // Keep plate-matched vehicles that also match driver on mot_atual (empty activity ok only for plate)
+      for (const v of vehicles) {
+        if (!filters.driverRaw) continue;
+        const mot = (v.mot_atual || "").toLowerCase();
+        if (!mot.includes(filters.driverRaw.toLowerCase())) continue;
+        byVehicleMap.set(Number(v.vei_id), {
+          veiId: Number(v.vei_id),
+          placa: v.placa,
+          motAtual: v.mot_atual,
+          currentFunction: "Sem macro no período",
+          currentMacroName: null,
+          lastMacroAtIso: null,
+          minutesInCurrentState: null,
+          macrosCount: 0,
+          driverChangesCount: 0,
+          mun: null,
+          uf: null,
+        });
+      }
     }
 
-    // Feed is already ordered DESC, so first macro seen per vehicle is its latest state
+    // Feed is already ordered DESC, so first macro seen per vehicle is its latest state.
+    // Always upsert from feed so driver matches on mot_nome are not dropped.
     for (const item of feed) {
-      const summary = byVehicleMap.get(item.veiId);
-      if (!summary) continue;
+      let summary = byVehicleMap.get(item.veiId);
+      if (!summary) {
+        summary = {
+          veiId: item.veiId,
+          placa: item.placa,
+          motAtual: item.motNome,
+          currentFunction: "Sem macro no período",
+          currentMacroName: null,
+          lastMacroAtIso: null,
+          minutesInCurrentState: null,
+          macrosCount: 0,
+          driverChangesCount: 0,
+          mun: null,
+          uf: null,
+        };
+        byVehicleMap.set(item.veiId, summary);
+      }
 
       if (item.kind === "troca_motorista") {
         summary.driverChangesCount++;
@@ -178,7 +234,19 @@ export async function GET(request: Request) {
       }
     }
 
-    const byVehicle = Array.from(byVehicleMap.values());
+    let byVehicle = Array.from(byVehicleMap.values());
+    if (restrictToFeed) {
+      byVehicle = byVehicle.filter(
+        (v) =>
+          v.macrosCount > 0 ||
+          v.driverChangesCount > 0 ||
+          (Boolean(filters.driverRaw) &&
+            (v.motAtual || "").toLowerCase().includes(filters.driverRaw.toLowerCase()) &&
+            filters.funcFilter === "all")
+      );
+    }
+    byVehicle.sort((a, b) => a.placa.localeCompare(b.placa, "pt-BR"));
+
     const distCounts = new Map<JourneyFunction | "Sem macro no período", number>();
     for (const f of ALL_JOURNEY_FUNCTIONS) distCounts.set(f, 0);
     distCounts.set("Sem macro no período", 0);
