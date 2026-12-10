@@ -1,5 +1,10 @@
 import { sql } from "./db";
 import { formatIsoBrt, validateQueryDateRange } from "./date-brt";
+import {
+  EVT59_DRIVER_LATERAL_JOIN,
+  RESOLVED_MOT_ID_SQL,
+  RESOLVED_MOT_NOME_SQL,
+} from "./driver-resolution";
 import { sanitizeCsvCell } from "./export-utils";
 import {
   computeVehicleIdleAndSpeed,
@@ -176,12 +181,12 @@ export async function buildHistoryWhere(
 
   if (filters.motId !== null) {
     params.push(String(filters.motId));
-    parts.push(`m.mot_id = $${params.length}::bigint`);
+    parts.push(`(${RESOLVED_MOT_ID_SQL}) = $${params.length}::bigint`);
   }
 
   if (filters.driverName) {
     params.push(`%${filters.driverName}%`);
-    parts.push(`m.mot_nome ILIKE $${params.length}`);
+    parts.push(`(${RESOLVED_MOT_NOME_SQL}) ILIKE $${params.length}`);
   }
 
   if (cursorDt && cursorMid) {
@@ -273,6 +278,14 @@ export function mapHistoryRow(row: HistoryDbRow): HistoryMessageRow {
   };
 }
 
+const HISTORY_FROM = `
+  FROM tc_messages m
+  INNER JOIN tc_vehicles v ON v.vei_id = m.vei_id
+  LEFT JOIN tc_macro_items mi ON mi.tfr_id = m.tfr_id
+  LEFT JOIN tc_macro_groups mg ON mg.tgr_id = mi.tgr_id
+  ${EVT59_DRIVER_LATERAL_JOIN}
+`;
+
 const HISTORY_SELECT = `
   SELECT
     m.m_id::text,
@@ -293,8 +306,8 @@ const HISTORY_SELECT = `
     m.odm::text,
     m.rpm,
     m.bat,
-    m.mot_id::text,
-    m.mot_nome,
+    (${RESOLVED_MOT_ID_SQL})::text AS mot_id,
+    (${RESOLVED_MOT_NOME_SQL}) AS mot_nome,
     m.tfr_id::text,
     m.d_mac,
     m.evt54,
@@ -303,10 +316,7 @@ const HISTORY_SELECT = `
     m.evt_json,
     mi.nm AS macro_nm,
     mg.nm AS group_nm
-  FROM tc_messages m
-  INNER JOIN tc_vehicles v ON v.vei_id = m.vei_id
-  LEFT JOIN tc_macro_items mi ON mi.tfr_id = m.tfr_id
-  LEFT JOIN tc_macro_groups mg ON mg.tgr_id = mi.tgr_id
+  ${HISTORY_FROM}
 `;
 
 export async function fetchHistoryPage(
@@ -355,8 +365,7 @@ export async function countHistoryMessages(
   if (!where.ok) return where;
   const rows = await sql<{ cnt: string }>(
     `SELECT COUNT(*)::text AS cnt
-     FROM tc_messages m
-     INNER JOIN tc_vehicles v ON v.vei_id = m.vei_id
+     ${HISTORY_FROM}
      WHERE ${where.clause}`,
     where.params
   );

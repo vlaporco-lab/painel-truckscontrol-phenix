@@ -8,6 +8,11 @@ import {
   validateQueryDateRange,
 } from "@/lib/date-brt";
 import {
+  EVT59_DRIVER_LATERAL_JOIN,
+  RESOLVED_MOT_ID_SQL,
+  RESOLVED_MOT_NOME_SQL,
+} from "@/lib/driver-resolution";
+import {
   buildMacrosFeedWhere,
   buildMacrosVehicleWhere,
   parseMacrosFeedFilters,
@@ -99,8 +104,8 @@ export async function GET(request: Request) {
            m.tp_msg,
            m.tfr_id::text,
            mi.nm AS macro_nm,
-           m.mot_id::text,
-           COALESCE(m.mot_nome, v.mot_atual) AS mot_nome,
+           (${RESOLVED_MOT_ID_SQL})::text AS mot_id,
+           (${RESOLVED_MOT_NOME_SQL}) AS mot_nome,
            m.mun,
            m.uf,
            m.rua,
@@ -110,6 +115,7 @@ export async function GET(request: Request) {
          FROM tc_messages m
          INNER JOIN tc_vehicles v ON v.vei_id = m.vei_id
          LEFT JOIN tc_macro_items mi ON mi.tfr_id = m.tfr_id
+         ${EVT59_DRIVER_LATERAL_JOIN}
          WHERE ${feedWhere.parts.join(" AND ")}
          ORDER BY m.dt DESC
          LIMIT $${feedLimitIdx}`,

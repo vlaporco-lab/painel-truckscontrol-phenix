@@ -46,6 +46,7 @@ test("buildMacrosFeedWhere: placa + motorista + período (params $3/$4)", () => 
   assert.ok(where.parts.some((p) => p.includes("tp_msg = 3 OR m.evt59")));
   assert.ok(where.parts.some((p) => p.includes("LIKE $3")));
   assert.ok(where.parts.some((p) => p.includes("ILIKE $4")));
+  assert.ok(where.parts.some((p) => p.includes("evt_drv.mot_nome")));
   assert.deepEqual(where.params, ["%TOT2020%", "%Silva%"]);
 });
 
