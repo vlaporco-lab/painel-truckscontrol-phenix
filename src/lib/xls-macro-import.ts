@@ -34,7 +34,10 @@ export interface XlsMacroRawRow {
   longitude: unknown;
 }
 
+export type ImportRowKind = "macro" | "driver_login";
+
 export interface NormalizedImportMacro {
+  kind: ImportRowKind;
   dedupeKey: string;
   mId: string;
   placa: string;
@@ -49,12 +52,17 @@ export interface NormalizedImportMacro {
   rua: string | null;
   odm: number | null;
   mLog: boolean;
+  /** Preenchido em driver_login (evt59); null nas macros. */
+  motNome: string | null;
 }
 
 export interface ParseXlsMacroStats {
   rowsTotal: number;
   rowsMacro: number;
+  rowsDriverLogin: number;
   rowsAccepted: number;
+  rowsAcceptedMacros: number;
+  rowsAcceptedDriverLogins: number;
   rowsSkippedOverlap: number;
   rowsSkippedInvalid: number;
   internalDuplicates: number;
@@ -154,6 +162,31 @@ export function buildMacroDedupeKey(input: {
   return crypto.createHash("sha256").update(material, "utf8").digest("hex");
 }
 
+export function buildDriverLoginDedupeKey(input: {
+  placa: string;
+  dtIso: string;
+  motNome: string;
+  sentido: string | null;
+}): string {
+  const mot = normalizeMacroName(input.motNome);
+  const sentido = normalizeMacroName(input.sentido ?? "");
+  const material = `${input.placa}|${input.dtIso}|evt59|${mot}|${sentido}`;
+  return crypto.createHash("sha256").update(material, "utf8").digest("hex");
+}
+
+/** Extrai o nome do Evento portal "Senha identificada, condutor NOME". */
+export function parseSenhaIdentificadaCondutor(descricao: string): string | null {
+  const first = descricao.split(/\r?\n/)[0]?.trim() ?? "";
+  const m = /^senha\s+identificada\s*,\s*condutor\s+(.+)$/i.exec(first);
+  if (!m) return null;
+  const nome = m[1]!.trim().replace(/\s+/g, " ");
+  return nome.length >= 2 ? nome.slice(0, 200) : null;
+}
+
+export function isEventoTipoMensagem(tipo: string): boolean {
+  return normalizeMacroName(tipo) === "EVENTO";
+}
+
 export function syntheticMidFromDedupeKey(dedupeKey: string): string {
   const hash = crypto.createHash("sha256").update(dedupeKey, "utf8").digest();
   let n = 0;
@@ -195,8 +228,9 @@ export function isMacroTipoMensagem(tipo: string): boolean {
 }
 
 /**
- * Normalizes portal XLS rows into importable macros.
- * v1: only Tipo Mensagem = Macro. Applies skipFromIso overlap filter when provided.
+ * Normalizes portal XLS rows into importable macros + driver logins (evt59).
+ * Accepts Tipo=Macro and Tipo=Evento with "Senha identificada, condutor NOME".
+ * Applies skipFromIso overlap filter when provided.
  */
 export function normalizeXlsMacroRows(
   rows: XlsMacroRawRow[],
@@ -212,6 +246,9 @@ export function normalizeXlsMacroRows(
   const seenKeys = new Set<string>();
   const items: NormalizedImportMacro[] = [];
   let rowsMacro = 0;
+  let rowsDriverLogin = 0;
+  let rowsAcceptedMacros = 0;
+  let rowsAcceptedDriverLogins = 0;
   let rowsSkippedOverlap = 0;
   let rowsSkippedInvalid = 0;
   let internalDuplicates = 0;
@@ -221,8 +258,22 @@ export function normalizeXlsMacroRows(
 
   for (const row of rows) {
     const tipo = asTrimmedString(row.tipoMensagem);
-    if (!isMacroTipoMensagem(tipo)) continue;
-    rowsMacro += 1;
+    const isMacro = isMacroTipoMensagem(tipo);
+    const isEvento = isEventoTipoMensagem(tipo);
+    if (!isMacro && !isEvento) continue;
+
+    const dMac = asTrimmedString(row.descricao);
+    let kind: ImportRowKind | null = null;
+    let motNome: string | null = null;
+    if (isMacro) {
+      kind = "macro";
+      rowsMacro += 1;
+    } else {
+      motNome = parseSenhaIdentificadaCondutor(dMac);
+      if (!motNome) continue; // outros Eventos (ignição etc.) ignorados
+      kind = "driver_login";
+      rowsDriverLogin += 1;
+    }
 
     const placa = normalizeSinglePlate(asTrimmedString(row.placa));
     if (!isValidPlate(placa)) {
@@ -253,7 +304,6 @@ export function normalizeXlsMacroRows(
       continue;
     }
 
-    const dMac = asTrimmedString(row.descricao);
     if (!dMac) {
       rowsSkippedInvalid += 1;
       if (errors.length < 50) errors.push("descricao_vazia");
@@ -261,18 +311,22 @@ export function normalizeXlsMacroRows(
     }
 
     const sentido = asTrimmedString(row.sentido) || null;
-    const dedupeKey = buildMacroDedupeKey({ placa, dtIso, dMac, sentido });
+    const dedupeKey =
+      kind === "macro"
+        ? buildMacroDedupeKey({ placa, dtIso, dMac, sentido })
+        : buildDriverLoginDedupeKey({ placa, dtIso, motNome: motNome!, sentido });
     if (seenKeys.has(dedupeKey)) {
       internalDuplicates += 1;
       continue;
     }
     seenKeys.add(dedupeKey);
 
-    const tfrId = resolveTfrIdFromMacroName(dMac);
-    if (tfrId === null) unmatchedMacroNames += 1;
+    const tfrId = kind === "macro" ? resolveTfrIdFromMacroName(dMac) : null;
+    if (kind === "macro" && tfrId === null) unmatchedMacroNames += 1;
 
     const loc = parseLocationParts(asTrimmedString(row.localizacao));
     items.push({
+      kind,
       dedupeKey,
       mId: syntheticMidFromDedupeKey(dedupeKey),
       placa,
@@ -287,7 +341,10 @@ export function normalizeXlsMacroRows(
       rua: loc.rua,
       odm: parseOdm(row.hodometro),
       mLog: parseLogFlag(row.log),
+      motNome: kind === "driver_login" ? motNome : null,
     });
+    if (kind === "macro") rowsAcceptedMacros += 1;
+    else rowsAcceptedDriverLogins += 1;
   }
 
   return {
@@ -295,7 +352,10 @@ export function normalizeXlsMacroRows(
     stats: {
       rowsTotal: rows.length,
       rowsMacro,
+      rowsDriverLogin,
       rowsAccepted: items.length,
+      rowsAcceptedMacros,
+      rowsAcceptedDriverLogins,
       rowsSkippedOverlap,
       rowsSkippedInvalid,
       internalDuplicates,

@@ -64,21 +64,30 @@ function readRows(raw: unknown): NormalizedImportMacro[] | null {
   for (const item of raw) {
     if (!item || typeof item !== "object") return null;
     const o = item as Record<string, unknown>;
+    const kindRaw = typeof o.kind === "string" ? o.kind : "macro";
+    const kind = kindRaw === "driver_login" ? "driver_login" : "macro";
     const dedupeKey = typeof o.dedupeKey === "string" ? o.dedupeKey : "";
     const mId = typeof o.mId === "string" ? o.mId : String(o.mId ?? "");
     const placa = typeof o.placa === "string" ? o.placa : "";
     const dtIso = typeof o.dtIso === "string" ? o.dtIso : "";
     const dMac = typeof o.dMac === "string" ? o.dMac : "";
+    const motNome =
+      typeof o.motNome === "string" && o.motNome.trim() ? o.motNome.trim().slice(0, 200) : null;
     if (!/^[a-f0-9]{64}$/.test(dedupeKey) || !/^\d+$/.test(mId) || !placa || !dtIso || !dMac) {
       return null;
     }
+    if (kind === "driver_login" && !motNome) return null;
     out.push({
+      kind,
       dedupeKey,
       mId,
       placa: placa.slice(0, 12),
       dtIso,
       dMac: dMac.slice(0, 4000),
-      tfrId: typeof o.tfrId === "number" && Number.isSafeInteger(o.tfrId) ? o.tfrId : null,
+      tfrId:
+        kind === "macro" && typeof o.tfrId === "number" && Number.isSafeInteger(o.tfrId)
+          ? o.tfrId
+          : null,
       sentido: typeof o.sentido === "string" ? o.sentido.slice(0, 80) : null,
       lat: typeof o.lat === "number" && Number.isFinite(o.lat) ? o.lat : null,
       lon: typeof o.lon === "number" && Number.isFinite(o.lon) ? o.lon : null,
@@ -87,6 +96,7 @@ function readRows(raw: unknown): NormalizedImportMacro[] | null {
       rua: typeof o.rua === "string" ? o.rua.slice(0, 200) : null,
       odm: typeof o.odm === "number" && Number.isSafeInteger(o.odm) ? o.odm : null,
       mLog: Boolean(o.mLog),
+      motNome: kind === "driver_login" ? motNome : null,
     });
   }
   return out;

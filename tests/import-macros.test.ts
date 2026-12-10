@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildDriverLoginDedupeKey,
   buildMacroDedupeKey,
   cellToBrtIso,
   excelSerialToBrtIso,
   isSyntheticMid,
   normalizeXlsMacroRows,
   parseLocationParts,
+  parseSenhaIdentificadaCondutor,
   syntheticMidFromDedupeKey,
   SYNTHETIC_MID_BASE,
   type XlsMacroRawRow,
@@ -96,7 +98,7 @@ test("m_id sintético estável na faixa reservada e dedupe composto", () => {
   assert.equal(isSyntheticMid("190660822430"), false);
 });
 
-test("normalizeXlsMacroRows: só Macro, overlap, duplicatas internas, placa composta", () => {
+test("normalizeXlsMacroRows: Macro + Evento senha/condutor, overlap e dedupe", () => {
   const serial = excelSerialFor(2026, 11, 3, 6, 35, 2);
   const rows: XlsMacroRawRow[] = [
     macroRow({ data: serial, descricao: "INICIO DE VIAGEM", placa: "AQU0A38 + ABC1D23" }),
@@ -110,6 +112,21 @@ test("normalizeXlsMacroRows: só Macro, overlap, duplicatas internas, placa comp
       data: excelSerialFor(2026, 11, 30, 16, 0, 0),
       descricao: "FIM DE TRAJETO",
     }),
+    macroRow({
+      data: excelSerialFor(2026, 11, 3, 6, 30, 0),
+      descricao: "Senha identificada, condutor CARLOS MANUEL FERNANDES LUIS",
+      tipoMensagem: "Evento",
+    }),
+    macroRow({
+      data: excelSerialFor(2026, 11, 3, 6, 31, 0),
+      descricao: "Ignição ligada",
+      tipoMensagem: "Evento",
+    }),
+    macroRow({
+      data: excelSerialFor(2026, 11, 3, 6, 30, 0),
+      descricao: "Senha identificada, condutor CARLOS MANUEL FERNANDES LUIS",
+      tipoMensagem: "Evento",
+    }), // dup login
   ];
 
   const { items, stats } = normalizeXlsMacroRows(rows, {
@@ -117,12 +134,19 @@ test("normalizeXlsMacroRows: só Macro, overlap, duplicatas internas, placa comp
   });
 
   assert.equal(stats.rowsMacro, 3);
-  assert.equal(stats.internalDuplicates, 1);
+  assert.equal(stats.rowsDriverLogin, 2);
+  assert.equal(stats.internalDuplicates, 2); // 1 macro + 1 login
   assert.equal(stats.rowsSkippedOverlap, 1);
-  assert.equal(items.length, 1);
-  assert.equal(items[0]!.placa, "AQU0A38");
-  assert.equal(items[0]!.tfrId, 1533260);
-  assert.equal(items[0]!.uf, "SP");
+  assert.equal(stats.rowsAcceptedMacros, 1);
+  assert.equal(stats.rowsAcceptedDriverLogins, 1);
+  assert.equal(items.length, 2);
+  const login = items.find((i) => i.kind === "driver_login");
+  const macro = items.find((i) => i.kind === "macro");
+  assert.equal(macro?.placa, "AQU0A38");
+  assert.equal(macro?.tfrId, 1533260);
+  assert.equal(macro?.uf, "SP");
+  assert.equal(login?.motNome, "CARLOS MANUEL FERNANDES LUIS");
+  assert.equal(login?.tfrId, null);
 });
 
 test("verifyImportBearer timing-safe e rate limit básico", () => {
@@ -226,6 +250,7 @@ test("upsert import + ledger + skipFrom contínuo (PGlite)", async () => {
     sentido: "Veículo -> Central",
   });
   const item = {
+    kind: "macro" as const,
     dedupeKey: key,
     mId: syntheticMidFromDedupeKey(key),
     placa: "IMP1A01",
@@ -240,12 +265,51 @@ test("upsert import + ledger + skipFrom contínuo (PGlite)", async () => {
     rua: "Rua Teste",
     odm: 1000,
     mLog: false,
+    motNome: null,
   };
 
   const first = await upsertImportedMacrosBatch([item]);
   assert.equal(first.inserted, 1);
   const second = await upsertImportedMacrosBatch([item]);
   assert.equal(second.inserted, 0);
+
+  const loginDedupe = buildDriverLoginDedupeKey({
+    placa: "IMP1A01",
+    dtIso: "2026-11-10T07:55:00-03:00",
+    motNome: "JOAO TESTE",
+    sentido: "Veículo -> Central",
+  });
+  const loginItem = {
+    kind: "driver_login" as const,
+    dedupeKey: loginDedupe,
+    mId: syntheticMidFromDedupeKey(loginDedupe),
+    placa: "IMP1A01",
+    dtIso: "2026-11-10T07:55:00-03:00",
+    dMac: "Senha identificada, condutor JOAO TESTE",
+    tfrId: null,
+    sentido: "Veículo -> Central",
+    lat: -22.9,
+    lon: -48.4,
+    mun: "BOTUCATU",
+    uf: "SP",
+    rua: "Rua Teste",
+    odm: 1000,
+    mLog: false,
+    motNome: "JOAO TESTE",
+  };
+  const loginIns = await upsertImportedMacrosBatch([loginItem]);
+  assert.equal(loginIns.inserted, 1);
+  const loginRow = await sql<{ evt59: boolean; mot_nome: string | null; tp_msg: string }>(
+    `SELECT evt59, mot_nome, tp_msg::text FROM tc_messages WHERE dedupe_key = $1`,
+    [loginDedupe]
+  );
+  assert.equal(loginRow[0]?.evt59, true);
+  assert.equal(loginRow[0]?.mot_nome, "JOAO TESTE");
+  assert.equal(Number(loginRow[0]?.tp_msg), 2);
+  assert.equal(
+    parseSenhaIdentificadaCondutor("Senha identificada, condutor CARLOS MANUEL"),
+    "CARLOS MANUEL"
+  );
 
   await markImportFileDone(
     {

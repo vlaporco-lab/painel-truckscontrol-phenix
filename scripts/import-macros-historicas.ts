@@ -334,7 +334,11 @@ async function processFile(
     base.stats = stats;
 
     if (items.length === 0) {
-      return { ...base, status: stats.rowsMacro === 0 ? "no_macros" : "dry_run" };
+      return {
+        ...base,
+        status:
+          stats.rowsMacro === 0 && stats.rowsDriverLogin === 0 ? "no_macros" : "dry_run",
+      };
     }
 
     if (!args.apply) {
@@ -483,7 +487,10 @@ async function main(): Promise<void> {
           plates: report.stats?.plates ?? [],
           rowsTotal: report.stats?.rowsTotal ?? 0,
           rowsMacro: report.stats?.rowsMacro ?? 0,
+          rowsDriverLogin: report.stats?.rowsDriverLogin ?? 0,
           rowsAccepted: report.stats?.rowsAccepted ?? 0,
+          rowsAcceptedMacros: report.stats?.rowsAcceptedMacros ?? 0,
+          rowsAcceptedDriverLogins: report.stats?.rowsAcceptedDriverLogins ?? 0,
           skippedOverlap: report.stats?.rowsSkippedOverlap ?? 0,
           internalDuplicates: report.stats?.internalDuplicates ?? 0,
           period: [report.stats?.periodStartIso ?? null, report.stats?.periodEndIso ?? null],
@@ -505,8 +512,13 @@ async function main(): Promise<void> {
     skippedLedger: reports.filter((r) => r.status === "skipped_ledger").length,
     errors: failedFiles.length,
     plates: Array.from(new Set(reports.flatMap((r) => r.stats?.plates ?? []))).sort(),
-    macrosAccepted: reports.reduce((a, r) => a + (r.stats?.rowsAccepted ?? 0), 0),
-    macrosInserted: reports.reduce((a, r) => a + r.inserted, 0),
+    rowsAccepted: reports.reduce((a, r) => a + (r.stats?.rowsAccepted ?? 0), 0),
+    macrosAccepted: reports.reduce((a, r) => a + (r.stats?.rowsAcceptedMacros ?? 0), 0),
+    driverLoginsAccepted: reports.reduce(
+      (a, r) => a + (r.stats?.rowsAcceptedDriverLogins ?? 0),
+      0
+    ),
+    rowsInserted: reports.reduce((a, r) => a + r.inserted, 0),
     skippedOverlap: reports.reduce((a, r) => a + (r.stats?.rowsSkippedOverlap ?? 0), 0),
     internalDuplicates: reports.reduce((a, r) => a + (r.stats?.internalDuplicates ?? 0), 0),
     errorMessages: failedFiles.map((r) => ({ file: r.relativePath, error: r.error })),
