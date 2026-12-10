@@ -129,21 +129,26 @@ export async function upsertImportedMacrosBatch(
     if (existingSet.has(m.mId) || existingKeys.has(m.dedupeKey)) continue;
     wouldInsert += 1;
     const base = params.length;
+    const isLogin = m.kind === "driver_login";
+    // Macro: tp_msg=3, evt59=false. Login: tp_msg=2, evt59=true, mot_nome preenchido.
     valuesSql.push(
-      `($${base + 1}::bigint,$${base + 2}::bigint,$${base + 3}::timestamptz,NULL,3,NULL,$${base + 4},$${base + 5},$${base + 6},$${base + 7},NULL,$${base + 8},NULL,NULL,$${base + 9}::bigint,NULL,NULL,NULL,NULL,$${base + 10}::bigint,$${base + 11},FALSE,FALSE,$${base + 12},'{}'::jsonb,$${base + 13},$${base + 14})`
+      `($${base + 1}::bigint,$${base + 2}::bigint,$${base + 3}::timestamptz,NULL,$${base + 4}::integer,NULL,$${base + 5},$${base + 6},$${base + 7},$${base + 8},NULL,$${base + 9},NULL,NULL,$${base + 10}::bigint,NULL,NULL,NULL,$${base + 11},$${base + 12}::bigint,$${base + 13},FALSE,$${base + 14}::boolean,$${base + 15},'{}'::jsonb,$${base + 16},$${base + 17})`
     );
     params.push(
       toBigIntText(m.mId),
       toBigIntText(m.veiId),
       m.dtIso,
+      isLogin ? 2 : 3,
       m.lat,
       m.lon,
       m.mun,
       m.uf,
       m.rua,
       toBigIntText(m.odm),
-      toBigIntText(m.tfrId),
+      isLogin ? m.motNome : null,
+      isLogin ? null : toBigIntText(m.tfrId),
       m.dMac,
+      isLogin,
       m.mLog,
       IMPORT_SOURCE,
       m.dedupeKey
