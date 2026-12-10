@@ -1,3 +1,4 @@
+import { RESOLVED_MOT_NOME_SQL } from "./driver-resolution";
 import {
   ALL_JOURNEY_FUNCTIONS,
   PHENIX_17_MACROS,
@@ -92,7 +93,8 @@ export function buildMacrosFeedWhere(
   if (filters.driverRaw) {
     params.push(`%${filters.driverRaw}%`);
     const idx = startIdx + 1 + params.length;
-    parts.push(`COALESCE(m.mot_nome, v.mot_atual) ILIKE $${idx}`);
+    // Mesma regra da UI: mot_nome → evt59 ≤ dt → mot_atual (24h).
+    parts.push(`(${RESOLVED_MOT_NOME_SQL}) ILIKE $${idx}`);
   }
 
   return { parts, params };
