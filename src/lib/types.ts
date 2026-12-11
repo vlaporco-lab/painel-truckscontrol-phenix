@@ -226,6 +226,10 @@ export interface HealthCatalogsResponse {
   oldestMessageIso: string | null;
   newestMessageIso: string | null;
   messageRetentionDays: number;
+  /** Minutes since last successful RequestMensagemCB sync (null if never). */
+  cbCollectionLagMinutes: number | null;
+  /** True when lag exceeds ~20 min — risk of permanent CB loss if gap grows past ~1–2 h. */
+  cbCollectionLagWarning: boolean;
   endpoints: EndpointSyncStatus[];
   mirroringSample: MirroringVehicleItem[];
   expiringMirroring: MirroringVehicleItem[];

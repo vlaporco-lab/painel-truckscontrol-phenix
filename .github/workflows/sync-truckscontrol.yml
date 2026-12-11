@@ -2,7 +2,9 @@ name: Sync TrucksControl 24h
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    # RequestMensagemCB retém ~1h–2h; o Actions atrasa em repos privados (mediana
+    # histórica ~85–100 min com */30 → perda permanente de macros). Alvo ≤10 min.
+    - cron: "*/5 * * * *"
   workflow_dispatch: {}
 
 permissions: {}

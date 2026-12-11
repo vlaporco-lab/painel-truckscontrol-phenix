@@ -29,7 +29,6 @@ import {
   parsePageParams,
   type HistoryDbRow,
 } from "../src/lib/history.ts";
-import { getMessageRetentionDays } from "../src/lib/sync-service.ts";
 import {
   clearClientLoginFailures,
   createSessionToken,
@@ -51,8 +50,10 @@ import crypto from "node:crypto";
 import { sql, withTrySyncLock } from "../src/lib/db.ts";
 import {
   getCriticalSyncWarning,
+  getMessageRetentionDays,
   recordEndpointError,
   recordEndpointSuccess,
+  resolveMensagemCbCursor,
   updateEmbeddedMacroGroupsBatch,
   updateVehicleAccessoriesBatch,
   upsertActiveVehiclesBatch,
@@ -60,6 +61,7 @@ import {
   upsertMessagesBatch,
   upsertPendingVehiclesBatch,
 } from "../src/lib/sync-service.ts";
+import { SYNTHETIC_MID_BASE } from "../src/lib/xls-macro-import.ts";
 
 test("computeVehicleIdleAndSpeed: exclui tpMsg=3 (vel=-1, evt4=-1) e aplica teto de gap de 15 min", () => {
   const base = Date.parse("2026-12-01T11:00:00-03:00");
@@ -322,6 +324,27 @@ test("Upserts em lote (veículos, mensagens, acessórios, macros) e lease lock n
   );
   const warning = await getCriticalSyncWarning();
   assert.ok(warning && warning.includes("código 7"));
+});
+
+test("resolveMensagemCbCursor: cold-start ignora m_id sintético do XLS", async () => {
+  await sql(
+    `INSERT INTO tc_vehicles (vei_id, placa, status_espelhamento)
+     VALUES (900777, 'CUR1A01', 'ativo')
+     ON CONFLICT (vei_id) DO UPDATE SET placa = EXCLUDED.placa`
+  );
+  await sql(
+    `INSERT INTO tc_messages (
+       m_id, vei_id, dt, tp_msg, evt54, evt59, m_log, evt_json, source
+     ) VALUES
+       (190670111001, 900777, '2026-12-10T10:00:00-03:00', 3, FALSE, FALSE, FALSE, '{}'::jsonb, 'cb'),
+       ($1::bigint, 900777, '2026-11-05T08:00:00-03:00', 3, FALSE, FALSE, FALSE, '{}'::jsonb, 'xls_import')
+     ON CONFLICT (m_id) DO NOTHING`,
+    [String(SYNTHETIC_MID_BASE + 42)]
+  );
+
+  assert.equal(await resolveMensagemCbCursor("190670999999"), 190670999999);
+  assert.equal(await resolveMensagemCbCursor("1"), 190670111001);
+  assert.equal(await resolveMensagemCbCursor(null), 190670111001);
 });
 
 test("BIGINT 12 dígitos (190670994830): inserção em tc_messages e atualização de tc_sync_state.ultimo_mid", async () => {

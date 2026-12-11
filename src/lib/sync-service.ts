@@ -23,6 +23,7 @@ import {
 } from "./truckscontrol";
 import { formatIsoBrt } from "./date-brt";
 import type { DataMode } from "./types";
+import { IMPORT_SOURCE, SYNTHETIC_MID_BASE } from "./xls-macro-import";
 
 const SYNC_LOCK_ID = 7272901;
 
@@ -396,6 +397,28 @@ async function getEndpointState(endpoint: string): Promise<SyncStateRow | null> 
   return rows[0] ?? null;
 }
 
+/**
+ * Resolves the RequestMensagemCB cursor.
+ * When ultimo_mid is missing/≤1 (cold start), seeds from MAX(m_id) of **live CB**
+ * rows only — excludes XLS synthetic ids (≥ SYNTHETIC_MID_BASE) and import source.
+ */
+export async function resolveMensagemCbCursor(
+  storedUltimoMid: string | null | undefined
+): Promise<number> {
+  const stateMid = Number(storedUltimoMid ?? "1") || 1;
+  if (stateMid > 1) return stateMid;
+
+  const maxRow = await sql<{ max_mid: string | null }>(
+    `SELECT MAX(m_id)::text AS max_mid
+     FROM tc_messages
+     WHERE m_id < $1::bigint
+       AND COALESCE(source, 'cb') <> $2`,
+    [String(SYNTHETIC_MID_BASE), IMPORT_SOURCE]
+  );
+  const existingMax = Number(maxRow[0]?.max_mid ?? "1") || 1;
+  return existingMax > 1 ? existingMax : 1;
+}
+
 function canRunEndpoint(state: SyncStateRow | null, nowMs: number): { ok: true } | { ok: false; reason: string } {
   if (!state) return { ok: true };
   if (state.cooldown_until) {
@@ -620,15 +643,9 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
       await tryEndpoint(
         "RequestMensagemCB",
         async (state) => {
-          const stateMid = Number(state?.ultimo_mid ?? "1") || 1;
-          let lastMid = stateMid;
-          if (lastMid <= 1) {
-            const maxRow = await sql<{ max_mid: string | null }>(
-              "SELECT MAX(m_id)::text AS max_mid FROM tc_messages"
-            );
-            const existingMax = Number(maxRow[0]?.max_mid ?? "1") || 1;
-            if (existingMax > lastMid) lastMid = existingMax;
-          }
+          // Cold-start: never seed the CB cursor from XLS synthetic m_ids (8e15+),
+          // or the live stream would jump into the reserved range and go silent.
+          const lastMid = await resolveMensagemCbCursor(state?.ultimo_mid);
           const { items, maxMid, durationMs } = await fetchMessagesCB(lastMid);
 
           messagesInserted = await upsertMessagesBatch(items);

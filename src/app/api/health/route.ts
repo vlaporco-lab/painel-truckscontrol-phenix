@@ -204,6 +204,16 @@ export async function GET(request: Request) {
 
     const msgCbState = endpoints.find((e) => e.endpoint === "RequestMensagemCB");
     const ultimoMid = msgCbState?.ultimoMid || msgCountRows[0]?.max_mid || "1";
+    const cbLastSyncMs = msgCbState?.lastSyncAtIso
+      ? new Date(msgCbState.lastSyncAtIso).getTime()
+      : NaN;
+    const cbCollectionLagMinutes =
+      Number.isFinite(cbLastSyncMs) && msgCbState?.lastStatus === "ok"
+        ? Math.max(0, Math.round((now.getTime() - cbLastSyncMs) / 60_000))
+        : null;
+    // Soft warning: Help CB ~1h; ops target ≤20 min lag before risk climbs.
+    const cbCollectionLagWarning =
+      cbCollectionLagMinutes !== null && cbCollectionLagMinutes >= 20;
 
     const response: HealthCatalogsResponse = {
       mode,
@@ -224,6 +234,8 @@ export async function GET(request: Request) {
         ? formatIsoBrt(new Date(msgCountRows[0].max_dt))
         : null,
       messageRetentionDays: getMessageRetentionDays(),
+      cbCollectionLagMinutes,
+      cbCollectionLagWarning,
       endpoints,
       mirroringSample: mirroringAll.slice(0, 60),
       expiringMirroring,
