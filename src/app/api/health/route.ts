@@ -211,9 +211,9 @@ export async function GET(request: Request) {
       Number.isFinite(cbLastSyncMs) && msgCbState?.lastStatus === "ok"
         ? Math.max(0, Math.round((now.getTime() - cbLastSyncMs) / 60_000))
         : null;
-    // Soft warning: Help CB ~1h; ops target ≤20 min lag before risk climbs.
+    // Soft warning: Help CB ~1h / parado ≳50 min → perda; ops target lag ≤15 min.
     const cbCollectionLagWarning =
-      cbCollectionLagMinutes !== null && cbCollectionLagMinutes >= 20;
+      cbCollectionLagMinutes !== null && cbCollectionLagMinutes >= 15;
 
     const response: HealthCatalogsResponse = {
       mode,
