@@ -24,3 +24,5 @@ Ou `repository_dispatch` type `tc-sync` no mesmo workflow.
 ## Lag
 
 Aba **Saúde & Catálogos** no portal (senha do app), ou GET `/api/sync` com o Bearer cron.
+
+<!-- publish-marker: agent bc-77070136 default-branch gate -->
