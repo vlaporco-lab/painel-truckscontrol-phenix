@@ -71,7 +71,8 @@ Valide no painel: Histórico por PLACA.
 
 ## Comportamento importante
 
-- **Overlap:** por padrão o app informa `skipFromIso`; use `--no-skip-from` para backfill/recuperação (o `.bat`/`.ps1` já faz isso).
+- **Overlap:** por padrão o app informa `skipFromIso`; use `--no-skip-from` para backfill/recuperação (o `.bat`/`.ps1` já faz isso). Sem essa flag (repo antigo), o CLI **ignora** o texto `--no-skip-from` e continua cortando — use a `main` atual ou `--skip-from 2099-12-31T00:00:00.000Z`.
+- **Dedupe no servidor:** além de `m_id`/`dedupe_key` (XLS), o upsert também rejeita se já existir mensagem CB com o mesmo `vei_id` + `dt` + texto (`d_mac` / login). Sem isso, `m_id` sintético (8e15+) criaria duplicata visual das macros já coletadas ao vivo.
 - **Placa composta** (`AAA1B23 + CCC4D56`): usa a **primeira** placa.
 - **`m_id` sintético:** faixa reservada `8e15+` (não conflita com `mId` real da TrucksControl).
 - **Ledger só no sucesso completo do arquivo:** se um lote falhar no meio, o arquivo não entra no ledger e pode ser reimportado.

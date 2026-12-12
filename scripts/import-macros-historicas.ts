@@ -48,7 +48,7 @@ interface FileReport {
   relativePath: string;
   sha256: string;
   byteSize: number;
-  status: "dry_run" | "skipped_ledger" | "imported" | "error" | "no_macros";
+  status: "dry_run" | "skipped_ledger" | "imported" | "error" | "no_macros" | "all_filtered";
   stats: ParseXlsMacroStats | null;
   inserted: number;
   skipped: number;
@@ -350,10 +350,17 @@ async function processFile(
     base.stats = stats;
 
     if (items.length === 0) {
+      // Em --apply, "dry_run" era enganoso: o apply rodou, mas o corte/filtro zerou o lote.
+      const emptyStatus =
+        stats.rowsMacro === 0 && stats.rowsDriverLogin === 0
+          ? "no_macros"
+          : args.apply
+            ? "all_filtered"
+            : "dry_run";
       return {
         ...base,
-        status:
-          stats.rowsMacro === 0 && stats.rowsDriverLogin === 0 ? "no_macros" : "dry_run",
+        status: emptyStatus,
+        skipped: stats.rowsSkippedOverlap + stats.internalDuplicates + stats.rowsSkippedInvalid,
       };
     }
 

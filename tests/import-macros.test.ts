@@ -273,6 +273,46 @@ test("upsert import + ledger + skipFrom contínuo (PGlite)", async () => {
   const second = await upsertImportedMacrosBatch([item]);
   assert.equal(second.inserted, 0);
 
+  // Mesmo conteúdo já no CB (m_id real, dedupe_key NULL) NÃO pode duplicar via XLS.
+  const cbTwinKey = buildMacroDedupeKey({
+    placa: "IMP1A01",
+    dtIso: "2026-11-30T14:50:02-03:00",
+    dMac: "FIM DE VIAGEM",
+    sentido: "Veículo -> Central",
+  });
+  await sql(
+    `UPDATE tc_messages
+     SET d_mac = 'FIM DE VIAGEM', tp_msg = 3
+     WHERE m_id = 190660822431`
+  );
+  const cbTwin = {
+    kind: "macro" as const,
+    dedupeKey: cbTwinKey,
+    mId: syntheticMidFromDedupeKey(cbTwinKey),
+    placa: "IMP1A01",
+    dtIso: "2026-11-30T14:50:02-03:00",
+    dMac: "FIM DE VIAGEM",
+    tfrId: 1533261,
+    sentido: "Veículo -> Central",
+    lat: -22.9,
+    lon: -48.4,
+    mun: "BOTUCATU",
+    uf: "SP",
+    rua: "Rua Teste",
+    odm: 1001,
+    mLog: false,
+    motNome: null,
+  };
+  const againstCb = await upsertImportedMacrosBatch([cbTwin]);
+  assert.equal(againstCb.inserted, 0);
+  const twinCount = await sql<{ c: string }>(
+    `SELECT COUNT(*)::text AS c FROM tc_messages
+     WHERE vei_id = 86196001 AND dt = '2026-11-30T14:50:02-03:00'::timestamptz
+       AND upper(trim(d_mac)) = 'FIM DE VIAGEM'`
+  );
+  assert.equal(twinCount[0]?.c, "1");
+
+
   const loginDedupe = buildDriverLoginDedupeKey({
     placa: "IMP1A01",
     dtIso: "2026-11-10T07:55:00-03:00",
