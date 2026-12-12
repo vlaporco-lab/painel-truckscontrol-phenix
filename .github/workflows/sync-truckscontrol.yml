@@ -1,23 +1,41 @@
 name: Sync TrucksControl 24h
 
-# Desenho (só-GitHub) — revisão crítica:
-# - NÃO usar */5 + laço de 50 min: com concurrency queue os jobs empilham;
-#   com cancel-in-progress o laço é abortado a cada gatilho → pior.
-# - Melhor: um job longo a cada ~45 min que chama /api/sync a cada ~90 s
-#   (~28 iterações ≈ 42 min). Cobertura contínua ≈1–2 min; pouca sobreposição.
-# - /api/sync é idempotente (lock Postgres + cursor ultimo_mid + ON CONFLICT).
-# - Auth: Bearer TC_CRON_SECRET (já no repo Actions). Sem secrets novos.
-# - Alerta: se lag CB ≥15 min, abre/atualiza issue com label cb-lag-alert
-#   via GITHUB_TOKEN (permissions.issues: write).
+# Coleta CB (RequestMensagemCB): buffer curto (~50–60 min).
 #
-# Nota: minutes grátis do Actions exigem repo PÚBLICO. Se o repo estiver
-# privado, o laço consome minutos da cota — conferir Settings → Billing.
+# Por que NÃO só "laço 42 min a cada 45":
+# - Repo PRIVADO consome cota de minutos; job de ~45 min × ~32/dia estoura free tier.
+# - Após trocar o cron (PR #12), o schedule do GitHub parou de disparar (13:45/14:00 UTC
+#   sem run). Schedule do Actions é atrasado/irregular e piora em repo privado.
+#
+# Desenho atual (plano A):
+# - Keepalive: a cada 15 min (UTC) um POST /api/sync curto (~1 min de runner).
+# - Laço longo: só via workflow_dispatch (manual) ou schedule raro, para cobrir
+#   buracos quando o schedule atrasar — use com repo PÚBLICO (minutos grátis).
+#
+# Plano B (Vinicius): Settings → Change visibility → Public; e/ou cron externo
+#   POST https://frota-truckscontrol.apps.grok.bot/api/sync
+#   Header: Authorization: Bearer <TC_CRON_SECRET>
+#   Intervalo sugerido: 5–10 min (cron-job.org / Cloudflare Worker / etc.).
+#
+# Auth: Bearer TC_CRON_SECRET. Sync idempotente (lock + cursor + ON CONFLICT).
 
 on:
   schedule:
-    # A cada 45 min (UTC). Drift do schedule é absorvido pelo laço interno.
-    - cron: "0,45 * * * *"
-  workflow_dispatch: {}
+    # Keepalive curto — prioridade é NÃO ficar >~40 min sem coleta.
+    # (Laço longo NÃO vai no schedule: em repo privado estoura minutos free.)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "keepalive = 1 sync; loop = laço ~90s por ~40 min (repo público recomendado)"
+        required: true
+        default: loop
+        type: choice
+        options:
+          - keepalive
+          - loop
+  repository_dispatch:
+    types: [tc-sync]
 
 permissions:
   contents: read
@@ -25,22 +43,71 @@ permissions:
 
 concurrency:
   group: sync-truckscontrol
-  # false = se o job anterior ainda roda, o novo espera (não cancela o laço).
+  # false = não aborta um laço em andamento; o próximo espera.
   cancel-in-progress: false
 
 jobs:
-  sync-loop:
+  keepalive:
+    # Cron */15, repository_dispatch, ou Run → keepalive.
+    if: |
+      github.event_name == 'schedule' ||
+      github.event_name == 'repository_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'keepalive')
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 3
     steps:
-      - name: Loop sync a cada ~90s (~42 min) + medir lag
+      - name: POST /api/sync (1x)
+        env:
+          TC_CRON_SECRET: ${{ secrets.TC_CRON_SECRET }}
+          SYNC_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/sync
+        run: |
+          set -euo pipefail
+          if [ -z "${TC_CRON_SECRET}" ]; then
+            echo "Erro: secret TC_CRON_SECRET não configurado no repositório." >&2
+            exit 1
+          fi
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+          HTTP_CODE="$(
+            curl -sS -o "${BODY_FILE}" -w "%{http_code}" \
+              --max-time 65 \
+              -X POST \
+              -H "Authorization: Bearer ${TC_CRON_SECRET}" \
+              -H "Accept: application/json" \
+              "${SYNC_ENDPOINT}"
+          )"
+          echo "Sync HTTP status: ${HTTP_CODE}"
+          python3 - "${BODY_FILE}" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          print("Sync summary:", json.dumps({
+              "ok": bool(data.get("ok")),
+              "lockAcquired": bool(data.get("lockAcquired")),
+              "messagesInserted": int(data.get("messagesInserted") or 0),
+              "cbCollectionLagMinutes": data.get("cbCollectionLagMinutes"),
+              "cbCollectionLagWarning": bool(data.get("cbCollectionLagWarning")),
+              "ultimoMid": data.get("ultimoMid"),
+          }, ensure_ascii=False))
+          PY
+          if [ "${HTTP_CODE}" != "200" ]; then
+            exit 1
+          fi
+
+  sync-loop:
+    # Só manual (Run → loop). Não agenda: consome ~40 min de runner por execução.
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'loop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Loop sync a cada ~90s (~40 min) + medir lag
         id: loop
         env:
           TC_CRON_SECRET: ${{ secrets.TC_CRON_SECRET }}
           SYNC_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/sync
           STATUS_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/sync
           INTERVAL_SEC: "90"
-          MAX_ITERATIONS: "28"
+          MAX_ITERATIONS: "26"
         run: |
           set -euo pipefail
 
@@ -74,7 +141,6 @@ jobs:
               echo "Falha HTTP ${HTTP_CODE} na iteração ${i}." >&2
             else
               OK=$((OK + 1))
-              # Extrai lag sem imprimir payload sensível
               python3 - "${BODY_FILE}" /tmp/sync_lag.env <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -123,7 +189,6 @@ jobs:
           echo "last_lag=${LAST_LAG}" >> "${GITHUB_OUTPUT}"
           echo "warn=${WARN}" >> "${GITHUB_OUTPUT}"
 
-          # Status final (GET) para gravar lag medido mesmo se o último POST falhou
           curl -sS -o "${BODY_FILE}" -w "%{http_code}" \
             --max-time 30 \
             -H "Authorization: Bearer ${TC_CRON_SECRET}" \
@@ -164,7 +229,6 @@ jobs:
           LABEL="cb-lag-alert"
           TITLE="[alerta] Coleta CB TrucksControl atrasada (≥15 min)"
 
-          # Garante label (idempotente)
           gh label create "${LABEL}" --color B60205 --description "Lag da coleta RequestMensagemCB" 2>/dev/null || true
 
           BODY=$(cat <<EOF
