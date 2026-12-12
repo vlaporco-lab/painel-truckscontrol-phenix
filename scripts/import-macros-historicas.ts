@@ -28,6 +28,9 @@ import {
 const BATCH_THROTTLE_MS = IMPORT_CLI_BATCH_THROTTLE_MS;
 const API_MAX_ATTEMPTS = IMPORT_CLI_API_MAX_ATTEMPTS;
 
+const DEFAULT_IMPORT_ROOT = "planilhas";
+const DEFAULT_IMPORT_BASE_URL = "https://frota-truckscontrol.apps.grok.bot";
+
 interface CliArgs {
   root: string;
   baseUrl: string;
@@ -36,6 +39,8 @@ interface CliArgs {
   force: boolean;
   month: string | null;
   skipFromIso: string | null;
+  /** When true, never apply overlap cut (recovery / backfill). */
+  noSkipFrom: boolean;
   batchSize: number;
 }
 
@@ -70,17 +75,21 @@ class ApiHttpError extends Error {
 
 function printHelp(): void {
   console.log(`Uso:
-  npm run import:macros -- --root "/caminho/Macros" [--dry-run|--apply] [opções]
+  npm run import:macros -- [--root pasta] [--dry-run|--apply] [opções]
+
+  Sem --root: usa a pasta "${DEFAULT_IMPORT_ROOT}/" na raiz do repo (aceita subpastas).
+  No Windows: preferir importar-planilhas.bat / importar-planilhas.ps1 (duplo clique).
 
 Opções:
-  --root PATH          Pasta raiz (varredura recursiva de .xls/.xlsx)
-  --base-url URL       Ex.: https://frota-truckscontrol.apps.grok.bot
+  --root PATH          Pasta raiz (varredura recursiva de .xls/.xlsx). Padrão: ${DEFAULT_IMPORT_ROOT}
+  --base-url URL       Padrão: ${DEFAULT_IMPORT_BASE_URL} (ou TC_IMPORT_BASE_URL)
   --secret ENV|VALOR   Secret Bearer (preferir env TC_IMPORT_SECRET)
   --dry-run            Só relatório (padrão)
   --apply              Envia lotes ao app
   --force              Reprocessa arquivo já no ledger
   --month YYYY-MM      Filtra pelo nome do arquivo/pasta (ex.: 2026-11 ou 11.2026)
   --skip-from ISO      Sobrescreve o corte de overlap (senão o app informa)
+  --no-skip-from       Não aplica corte de overlap (recuperação / backfill)
   --batch-size N       Padrão ${IMPORT_BATCH_MAX_ROWS}
   --help               Esta ajuda
 `);
@@ -89,12 +98,13 @@ Opções:
 function parseArgs(argv: string[]): CliArgs {
   const out: CliArgs = {
     root: "",
-    baseUrl: process.env.TC_IMPORT_BASE_URL?.trim() || "",
+    baseUrl: process.env.TC_IMPORT_BASE_URL?.trim() || DEFAULT_IMPORT_BASE_URL,
     secret: process.env.TC_IMPORT_SECRET?.trim() || process.env.TC_CRON_SECRET?.trim() || "",
     apply: false,
     force: false,
     month: null,
     skipFromIso: null,
+    noSkipFrom: false,
     batchSize: IMPORT_BATCH_MAX_ROWS,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -141,12 +151,18 @@ function parseArgs(argv: string[]): CliArgs {
       i++;
       continue;
     }
+    if (a === "--no-skip-from") {
+      out.noSkipFrom = true;
+      out.skipFromIso = null;
+      continue;
+    }
     if (a === "--batch-size" && next) {
       out.batchSize = Math.max(1, Math.min(IMPORT_BATCH_MAX_ROWS, Number(next) || IMPORT_BATCH_MAX_ROWS));
       i++;
       continue;
     }
   }
+  if (!out.root) out.root = DEFAULT_IMPORT_ROOT;
   return out;
 }
 
@@ -418,17 +434,14 @@ function buildRerunCommand(args: CliArgs, root: string): string {
   if (args.month) parts.push(`--month ${args.month}`);
   parts.push("--apply");
   if (args.force) parts.push("--force");
-  if (args.skipFromIso) parts.push(`--skip-from ${args.skipFromIso}`);
+  if (args.noSkipFrom) parts.push("--no-skip-from");
+  else if (args.skipFromIso) parts.push(`--skip-from ${args.skipFromIso}`);
   if (args.batchSize !== IMPORT_BATCH_MAX_ROWS) parts.push(`--batch-size ${args.batchSize}`);
   return parts.join(" ");
 }
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  if (!args.root) {
-    printHelp();
-    process.exit(2);
-  }
   if (args.apply && (!args.baseUrl || !args.secret)) {
     console.error("Para --apply informe --base-url e --secret (ou TC_IMPORT_BASE_URL / TC_IMPORT_SECRET).");
     process.exit(2);
@@ -446,6 +459,7 @@ async function main(): Promise<void> {
         root,
         filesMatched: files.length,
         monthFilter: args.month,
+        noSkipFrom: args.noSkipFrom,
         batchThrottleMs: args.apply ? BATCH_THROTTLE_MS : 0,
         apiMaxAttempts: API_MAX_ATTEMPTS,
       },
@@ -454,8 +468,8 @@ async function main(): Promise<void> {
     )
   );
 
-  let skipFromIso = args.skipFromIso;
-  if (args.apply || args.baseUrl) {
+  let skipFromIso: string | null = args.noSkipFrom ? null : args.skipFromIso;
+  if (!args.noSkipFrom && (args.apply || args.baseUrl)) {
     if (args.baseUrl && args.secret) {
       try {
         const st = await apiJson(args.baseUrl, args.secret, "GET", undefined, undefined, "bootstrap");
@@ -471,6 +485,8 @@ async function main(): Promise<void> {
         }
       }
     }
+  } else if (args.noSkipFrom) {
+    console.log(JSON.stringify({ skipFromIso: null, note: "no-skip-from" }, null, 2));
   }
 
   const reports: FileReport[] = [];
