@@ -1,6 +1,7 @@
 .DS_Store
 .env
 .env.*
+!.env.import.example
 *.log
 .next
 node_modules
@@ -8,3 +9,7 @@ out
 *.tsbuildinfo
 *.xls
 *.xlsx
+planilhas/**/*.xls
+planilhas/**/*.xlsx
+planilhas/**/*.XLS
+planilhas/**/*.XLSX
