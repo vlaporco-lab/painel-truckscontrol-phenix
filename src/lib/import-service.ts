@@ -1,10 +1,48 @@
 import { sql } from "./db";
+import { normalizeMacroName } from "./phenix-macros";
 import {
   IMPORT_BATCH_MAX_ROWS,
   IMPORT_SOURCE,
   SYNTHETIC_MID_BASE,
   type NormalizedImportMacro,
 } from "./xls-macro-import";
+
+/** Instant + content fingerprint so XLS rows collide with live CB (different m_id, null dedupe_key). */
+function contentFingerprint(input: {
+  veiId: number;
+  dtIso: string;
+  kind: "macro" | "driver_login";
+  dMac: string;
+  motNome: string | null;
+}): string {
+  const instant = Date.parse(input.dtIso);
+  const t = Number.isFinite(instant) ? String(instant) : input.dtIso;
+  if (input.kind === "driver_login") {
+    return `${input.veiId}|${t}|evt59|${normalizeMacroName(input.motNome ?? "")}`;
+  }
+  return `${input.veiId}|${t}|macro|${normalizeMacroName(input.dMac)}`;
+}
+
+function contentFingerprintFromDb(row: {
+  vei_id: string;
+  dt: string;
+  d_mac: string | null;
+  evt59: boolean;
+  mot_nome: string | null;
+  tp_msg: string;
+}): string | null {
+  const veiId = Number(row.vei_id);
+  if (!Number.isSafeInteger(veiId)) return null;
+  const instant = Date.parse(row.dt);
+  const t = Number.isFinite(instant) ? String(instant) : row.dt;
+  if (row.evt59 || Number(row.tp_msg) === 2) {
+    return `${veiId}|${t}|evt59|${normalizeMacroName(row.mot_nome ?? "")}`;
+  }
+  if (Number(row.tp_msg) === 3) {
+    return `${veiId}|${t}|macro|${normalizeMacroName(row.d_mac ?? "")}`;
+  }
+  return null;
+}
 
 export interface ImportFileMeta {
   sha256: string;
@@ -103,7 +141,7 @@ export async function upsertImportedMacrosBatch(
     return { inserted: 0, skipped: items.length, missingPlates: Array.from(missing).sort() };
   }
 
-  // Count existing by m_id or dedupe_key before insert for accurate skip stats.
+  // Existing XLS rows: synthetic m_id / dedupe_key.
   const existing = await sql<{ m_id: string }>(
     `SELECT m_id::text
      FROM tc_messages
@@ -121,12 +159,40 @@ export async function upsertImportedMacrosBatch(
     ).map((r) => r.dedupe_key)
   );
 
+  // Live CB rows: same vei_id+dt+texto, but real m_id and usually NULL dedupe_key.
+  const contentHits = await sql<{
+    vei_id: string;
+    dt: string;
+    d_mac: string | null;
+    evt59: boolean;
+    mot_nome: string | null;
+    tp_msg: string;
+  }>(
+    `SELECT vei_id::text, dt::text, d_mac, evt59, mot_nome, tp_msg::text
+     FROM tc_messages
+     WHERE vei_id = ANY($1::bigint[])
+       AND dt = ANY($2::timestamptz[])`,
+    [resolved.map((r) => r.veiId), resolved.map((r) => r.dtIso)]
+  );
+  const existingContent = new Set<string>();
+  for (const row of contentHits) {
+    const fp = contentFingerprintFromDb(row);
+    if (fp) existingContent.add(fp);
+  }
+
   const valuesSql: string[] = [];
   const params: unknown[] = [];
   let wouldInsert = 0;
 
   for (const m of resolved) {
-    if (existingSet.has(m.mId) || existingKeys.has(m.dedupeKey)) continue;
+    const contentKey = contentFingerprint(m);
+    if (
+      existingSet.has(m.mId) ||
+      existingKeys.has(m.dedupeKey) ||
+      existingContent.has(contentKey)
+    ) {
+      continue;
+    }
     wouldInsert += 1;
     const base = params.length;
     const isLogin = m.kind === "driver_login";
