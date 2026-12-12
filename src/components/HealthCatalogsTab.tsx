@@ -209,9 +209,9 @@ export function HealthCatalogsTab({
 
         {data?.cbCollectionLagWarning && (
           <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-            Coleta CB atrasada (~{data.cbCollectionLagMinutes ?? "?"} min desde o último sync ok).
-            O buffer da TrucksControl é curto (~1–2 h): gaps longos podem perder macros de forma
-            permanente. Dispare &quot;Sincronizar agora&quot; ou verifique o Actions.
+            Coleta CB atrasada (~{data.cbCollectionLagMinutes ?? "?"} min desde o último sync ok;
+            limiar 15 min). O buffer da TrucksControl é curto (~1–2 h): gaps longos podem perder
+            macros de forma permanente. Dispare &quot;Sincronizar agora&quot; ou verifique o Actions.
           </div>
         )}
 

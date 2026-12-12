@@ -49,6 +49,8 @@ import {
 import crypto from "node:crypto";
 import { sql, withTrySyncLock } from "../src/lib/db.ts";
 import {
+  CB_COLLECTION_LAG_WARN_MINUTES,
+  computeCbCollectionLagMinutes,
   getCriticalSyncWarning,
   getMessageRetentionDays,
   recordEndpointError,
@@ -62,6 +64,20 @@ import {
   upsertPendingVehiclesBatch,
 } from "../src/lib/sync-service.ts";
 import { SYNTHETIC_MID_BASE } from "../src/lib/xls-macro-import.ts";
+
+test("computeCbCollectionLagMinutes: só com last_status=ok", () => {
+  const now = Date.parse("2026-12-12T12:00:00.000Z");
+  assert.equal(computeCbCollectionLagMinutes(null, "ok", now), null);
+  assert.equal(
+    computeCbCollectionLagMinutes("2026-12-12T11:40:00.000Z", "error", now),
+    null
+  );
+  assert.equal(
+    computeCbCollectionLagMinutes("2026-12-12T11:40:00.000Z", "ok", now),
+    20
+  );
+  assert.ok(CB_COLLECTION_LAG_WARN_MINUTES === 15);
+});
 
 test("computeVehicleIdleAndSpeed: exclui tpMsg=3 (vel=-1, evt4=-1) e aplica teto de gap de 15 min", () => {
   const base = Date.parse("2026-12-01T11:00:00-03:00");

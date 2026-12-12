@@ -521,6 +521,63 @@ export async function ensureDataReady(): Promise<DataMode> {
   return "live";
 }
 
+/** Ops limiar: avisar antes da retenção CB (~50–60 min) estourar. */
+export const CB_COLLECTION_LAG_WARN_MINUTES = 15;
+
+export function computeCbCollectionLagMinutes(
+  lastSyncAtIso: string | null | undefined,
+  lastStatus: string | null | undefined,
+  nowMs: number = Date.now()
+): number | null {
+  if (!lastSyncAtIso || lastStatus !== "ok") return null;
+  const lastMs = new Date(lastSyncAtIso).getTime();
+  if (!Number.isFinite(lastMs)) return null;
+  return Math.max(0, Math.round((nowMs - lastMs) / 60_000));
+}
+
+export interface CbCollectionStatus {
+  ultimoMid: string | null;
+  lastSyncAtIso: string | null;
+  lastStatus: string | null;
+  cbCollectionLagMinutes: number | null;
+  cbCollectionLagWarning: boolean;
+}
+
+/** Snapshot do lag da coleta RequestMensagemCB (para /api/sync e alerta Actions). */
+export async function getCbCollectionStatus(
+  nowMs: number = Date.now()
+): Promise<CbCollectionStatus> {
+  const row = await getEndpointState("RequestMensagemCB");
+  const lastSyncAtIso = row?.last_sync_at ?? null;
+  const lastStatus = row?.last_status ?? null;
+  const lag = computeCbCollectionLagMinutes(lastSyncAtIso, lastStatus, nowMs);
+  return {
+    ultimoMid: row?.ultimo_mid ?? null,
+    lastSyncAtIso,
+    lastStatus,
+    cbCollectionLagMinutes: lag,
+    cbCollectionLagWarning:
+      lag !== null && lag >= CB_COLLECTION_LAG_WARN_MINUTES,
+  };
+}
+
+/** Persiste o lag medido em meta_json do endpoint CB (sem segredos). */
+export async function recordCbLagMeta(lagMinutes: number | null): Promise<void> {
+  if (lagMinutes === null) return;
+  await sql(
+    `UPDATE tc_sync_state
+     SET meta_json = COALESCE(meta_json, '{}'::jsonb) || $1::jsonb,
+         updated_at = NOW()
+     WHERE endpoint = 'RequestMensagemCB'`,
+    [
+      JSON.stringify({
+        cbLagMinutes: lagMinutes,
+        cbLagMeasuredAtIso: new Date().toISOString(),
+      }),
+    ]
+  );
+}
+
 /**
  * Returns a concise, sanitized diagnostic string when critical sync endpoints
  * (`RequestVeiculo` or `RequestMensagemCB`) are in error or cooldown state.

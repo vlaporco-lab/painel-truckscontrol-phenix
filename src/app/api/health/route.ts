@@ -2,7 +2,13 @@ import { jsonNoStore, verifyRequestSession } from "@/lib/auth";
 import { sql } from "@/lib/db";
 import { daysUntilBrDate, formatIsoBrt } from "@/lib/date-brt";
 import { PHENIX_17_MACROS, PHENIX_MAIN_GROUP_ID, PHENIX_MAIN_GROUP_NAME } from "@/lib/phenix-macros";
-import { ensureDataReady, getMessageRetentionDays, syncIfNeeded } from "@/lib/sync-service";
+import {
+  CB_COLLECTION_LAG_WARN_MINUTES,
+  computeCbCollectionLagMinutes,
+  ensureDataReady,
+  getMessageRetentionDays,
+  syncIfNeeded,
+} from "@/lib/sync-service";
 import { TRUCKSCONTROL_ENDPOINT } from "@/lib/truckscontrol";
 import type {
   AccessoryDistItem,
@@ -204,16 +210,14 @@ export async function GET(request: Request) {
 
     const msgCbState = endpoints.find((e) => e.endpoint === "RequestMensagemCB");
     const ultimoMid = msgCbState?.ultimoMid || msgCountRows[0]?.max_mid || "1";
-    const cbLastSyncMs = msgCbState?.lastSyncAtIso
-      ? new Date(msgCbState.lastSyncAtIso).getTime()
-      : NaN;
-    const cbCollectionLagMinutes =
-      Number.isFinite(cbLastSyncMs) && msgCbState?.lastStatus === "ok"
-        ? Math.max(0, Math.round((now.getTime() - cbLastSyncMs) / 60_000))
-        : null;
-    // Soft warning: Help CB ~1h / parado ≳50 min → perda; ops target lag ≤15 min.
+    const cbCollectionLagMinutes = computeCbCollectionLagMinutes(
+      msgCbState?.lastSyncAtIso,
+      msgCbState?.lastStatus,
+      now.getTime()
+    );
     const cbCollectionLagWarning =
-      cbCollectionLagMinutes !== null && cbCollectionLagMinutes >= 15;
+      cbCollectionLagMinutes !== null &&
+      cbCollectionLagMinutes >= CB_COLLECTION_LAG_WARN_MINUTES;
 
     const response: HealthCatalogsResponse = {
       mode,
