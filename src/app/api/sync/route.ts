@@ -1,4 +1,5 @@
 import {
+  hasAuthorizationBearer,
   jsonNoStore,
   verifyCronBearer,
   verifyCsrfHeaders,
@@ -19,7 +20,14 @@ export const maxDuration = 60;
  */
 export async function GET(request: Request) {
   if (!verifyCronBearer(request)) {
-    return jsonNoStore({ error: "Autenticação necessária." }, { status: 401 });
+    return jsonNoStore(
+      {
+        error: hasAuthorizationBearer(request)
+          ? "Bearer inválido. Use TC_CRON_SECRET ou TC_IMPORT_SECRET."
+          : "Autenticação necessária.",
+      },
+      { status: 401 }
+    );
   }
   try {
     const status = await getCbCollectionStatus();
@@ -37,11 +45,18 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  // Option 1: External 24/7 cron authenticated with TC_CRON_SECRET Bearer token (server-to-server, no browser CSRF)
+  // Option 1: External 24/7 cron with Bearer (TC_CRON_SECRET ou TC_IMPORT_SECRET; server-to-server, no browser CSRF)
   const isCron = verifyCronBearer(request);
 
   if (!isCron) {
-    // Option 2: Authenticated operator session + strict anti-CSRF headers
+    // Present but wrong Bearer → 401 (do not fall through to CSRF 403)
+    if (hasAuthorizationBearer(request)) {
+      return jsonNoStore(
+        { error: "Bearer inválido. Use TC_CRON_SECRET ou TC_IMPORT_SECRET." },
+        { status: 401 }
+      );
+    }
+    // Option 2: Authenticated operator session + strict anti-CSRF headers (unchanged when no Bearer)
     const csrf = verifyCsrfHeaders(request);
     if (!csrf.ok) {
       return jsonNoStore({ error: csrf.reason }, { status: 403 });

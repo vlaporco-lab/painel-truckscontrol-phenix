@@ -36,6 +36,7 @@ import {
   getTrustedProxyHop,
   GLOBAL_LOGIN_FAIL_SCOPE,
   GLOBAL_LOGIN_RATE_SCOPE,
+  hasAuthorizationBearer,
   LOGIN_CLIENT_BUCKET_COUNT,
   MAX_LOGIN_FAILURES,
   parseAndVerifySignature,
@@ -899,10 +900,13 @@ test("Histórico: consulta paginada no banco por placa sem truncar a página sil
 });
 
 test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", () => {
-  const prevSecret = process.env.TC_CRON_SECRET;
+  const prevCron = process.env.TC_CRON_SECRET;
+  const prevImport = process.env.TC_IMPORT_SECRET;
   const cronSecret = `unit-test-cron-${crypto.randomBytes(16).toString("hex")}`;
+  const importSecret = `unit-test-import-${crypto.randomBytes(16).toString("hex")}`;
   try {
     process.env.TC_CRON_SECRET = cronSecret;
+    process.env.TC_IMPORT_SECRET = importSecret;
 
     // Server-to-server cron request WITHOUT browser CSRF headers must pass Bearer check
     const cronReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
@@ -910,12 +914,27 @@ test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", 
       headers: { Authorization: `Bearer ${cronSecret}` },
     });
     assert.equal(verifyCronBearer(cronReq), true);
+    assert.equal(hasAuthorizationBearer(cronReq), true);
+
+    // Same scheduler secret used for import must also authenticate sync
+    const importReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${importSecret}` },
+    });
+    assert.equal(verifyCronBearer(importReq), true);
 
     const wrongCronReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
       method: "POST",
       headers: { Authorization: "Bearer unit-test-cron-wrong" },
     });
     assert.equal(verifyCronBearer(wrongCronReq), false);
+    assert.equal(hasAuthorizationBearer(wrongCronReq), true);
+
+    const noAuthReq = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
+      method: "POST",
+    });
+    assert.equal(verifyCronBearer(noAuthReq), false);
+    assert.equal(hasAuthorizationBearer(noAuthReq), false);
 
     // Browser CSRF guard accepts X-Phenix-Request: 1 without comparing Origin to internal Host
     const browserOk = new Request("http://127.0.0.1:3000/api/sync", {
@@ -927,6 +946,7 @@ test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", 
       },
     });
     assert.equal(verifyCsrfHeaders(browserOk).ok, true);
+    assert.equal(hasAuthorizationBearer(browserOk), false);
 
     const browserCrossSite = new Request("http://127.0.0.1:3000/api/sync", {
       method: "POST",
@@ -937,10 +957,52 @@ test("POST /api/sync cron Bearer auth (timing-safe) e CSRF reverse-proxy-safe", 
     });
     assert.equal(verifyCsrfHeaders(browserCrossSite).ok, false);
   } finally {
-    if (prevSecret === undefined) {
+    if (prevCron === undefined) {
       delete process.env.TC_CRON_SECRET;
     } else {
-      process.env.TC_CRON_SECRET = prevSecret;
+      process.env.TC_CRON_SECRET = prevCron;
+    }
+    if (prevImport === undefined) {
+      delete process.env.TC_IMPORT_SECRET;
+    } else {
+      process.env.TC_IMPORT_SECRET = prevImport;
+    }
+  }
+});
+
+test("sync auth branch: Bearer inválido → 401; sem Bearer → CSRF 403", () => {
+  const prevCron = process.env.TC_CRON_SECRET;
+  const prevImport = process.env.TC_IMPORT_SECRET;
+  const cronSecret = `unit-test-cron-${crypto.randomBytes(16).toString("hex")}`;
+  try {
+    process.env.TC_CRON_SECRET = cronSecret;
+    delete process.env.TC_IMPORT_SECRET;
+
+    // Mirrors POST /api/sync: present-but-wrong Bearer must not fall through to CSRF
+    const invalidBearer = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
+      method: "POST",
+      headers: { Authorization: "Bearer unit-test-cron-wrong" },
+    });
+    assert.equal(verifyCronBearer(invalidBearer), false);
+    assert.equal(hasAuthorizationBearer(invalidBearer), true);
+    // route returns 401 here (hasAuthorizationBearer) — CSRF is not consulted
+
+    const noBearer = new Request("https://frota-truckscontrol.apps.grok.bot/api/sync", {
+      method: "POST",
+    });
+    assert.equal(verifyCronBearer(noBearer), false);
+    assert.equal(hasAuthorizationBearer(noBearer), false);
+    assert.equal(verifyCsrfHeaders(noBearer).ok, false); // → 403 no painel path
+  } finally {
+    if (prevCron === undefined) {
+      delete process.env.TC_CRON_SECRET;
+    } else {
+      process.env.TC_CRON_SECRET = prevCron;
+    }
+    if (prevImport === undefined) {
+      delete process.env.TC_IMPORT_SECRET;
+    } else {
+      process.env.TC_IMPORT_SECRET = prevImport;
     }
   }
 });

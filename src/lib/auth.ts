@@ -620,13 +620,39 @@ export async function applyFailureDelay(failedCountOrMs = 1): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function verifyCronBearer(request: Request): boolean {
-  const secret = process.env.TC_CRON_SECRET?.trim() ?? "";
-  if (!secret) return false;
+/** True when Authorization has a non-empty Bearer token (value never logged). */
+export function hasAuthorizationBearer(request: Request): boolean {
+  return extractBearerToken(request) !== null;
+}
+
+function extractBearerToken(request: Request): string | null {
   const auth = request.headers.get("authorization") ?? "";
   const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  if (!match) return false;
-  return timingSafeEqualsSecret(match[1].trim(), secret);
+  if (!match) return null;
+  const candidate = match[1].trim();
+  return candidate.length > 0 ? candidate : null;
+}
+
+/** Timing-safe Bearer check against any configured secret (empty entries skipped). */
+function verifyBearerAgainstSecrets(request: Request, secrets: string[]): boolean {
+  const candidate = extractBearerToken(request);
+  if (!candidate) return false;
+  const configured = secrets.map((s) => s.trim()).filter((s) => s.length > 0);
+  for (const secret of configured) {
+    if (timingSafeEqualsSecret(candidate, secret)) return true;
+  }
+  return false;
+}
+
+/**
+ * Server-to-server auth for sync / CB status.
+ * Accepts TC_CRON_SECRET or TC_IMPORT_SECRET (same secret often used in external schedulers).
+ */
+export function verifyCronBearer(request: Request): boolean {
+  return verifyBearerAgainstSecrets(request, [
+    process.env.TC_CRON_SECRET ?? "",
+    process.env.TC_IMPORT_SECRET ?? "",
+  ]);
 }
 
 /**
@@ -634,22 +660,11 @@ export function verifyCronBearer(request: Request): boolean {
  * Prefers TC_IMPORT_SECRET; falls back to TC_CRON_SECRET / JORNADA_CRON_SECRET.
  */
 export function verifyImportBearer(request: Request): boolean {
-  const auth = request.headers.get("authorization") ?? "";
-  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  if (!match) return false;
-  const candidate = match[1].trim();
-  if (!candidate) return false;
-
-  const secrets = [
-    process.env.TC_IMPORT_SECRET?.trim() ?? "",
-    process.env.TC_CRON_SECRET?.trim() ?? "",
-    process.env.JORNADA_CRON_SECRET?.trim() ?? "",
-  ].filter((s) => s.length > 0);
-
-  for (const secret of secrets) {
-    if (timingSafeEqualsSecret(candidate, secret)) return true;
-  }
-  return false;
+  return verifyBearerAgainstSecrets(request, [
+    process.env.TC_IMPORT_SECRET ?? "",
+    process.env.TC_CRON_SECRET ?? "",
+    process.env.JORNADA_CRON_SECRET ?? "",
+  ]);
 }
 
 const importRateState = globalThis as unknown as {
