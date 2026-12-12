@@ -1,4 +1,4 @@
-# Importa macros .xls/.xlsx para o portal Frota (dry-run -> confirmação -> apply).
+﻿# Importa macros .xls/.xlsx para o portal Frota (dry-run -> confirmação -> apply).
 # Duplo clique via importar-planilhas.bat, ou:
 #   .\importar-planilhas.ps1
 #   .\importar-planilhas.ps1 "\\192.168.0.121\logistica\BEATRIZ DE BARROS VERTUAN- JORNADA DE TRABALHO\RELATÓRIOS PEDRO\Pedro - Situações Analisadas Felipe e Bia"
