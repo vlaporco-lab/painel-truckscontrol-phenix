@@ -13,6 +13,14 @@ Dados sensíveis: não copie `.xls` para o repositório Git. O CLI imprime só a
 
 Use **aspas** por causa dos espaços e acentos.
 
+## Formatos de planilha aceitos
+
+1. **Portal TrucksControl** (clássico): colunas `Placa`, `Data`, `Hora`, `Tipo Mensagem`, `Descrição`, …
+2. **Bittruck / jornada**: colunas `Placa`, `Data Hora Inicial`, `Macro Mensagem`, `Localização Inicial`, …  
+   Cada linha com `Macro Mensagem` vira uma macro (`Tipo=Macro` sintético). Sem coluna `mid`.
+
+Dedupe no servidor: `dedupe_key` / `m_id` sintético **e** `vei_id+dt+texto` contra o que o sync CB já gravou — pode importar 01–13/12 sem duplicar o que já está no painel (use `--no-skip-from`).
+
 ## Fluxo simples (Windows)
 
 1. Copie os `.xls` para a pasta `planilhas\` na raiz do repositório **ou** use o caminho UNC acima como argumento.

@@ -31,6 +31,8 @@ import {
   isRetryableImportStatus,
   parseRetryAfterSec,
 } from "../src/lib/import-cli-retry.ts";
+import * as XLSX from "xlsx";
+import { readPortalXlsMacroRows } from "../src/lib/xls-sheet-reader.ts";
 
 function macroRow(partial: Partial<XlsMacroRawRow> & { descricao: string; data: number }): XlsMacroRawRow {
   return {
@@ -82,6 +84,57 @@ test("resolveTfrIdFromMacroName cobre catálogo Phenix 17 e mensagens livres", (
   assert.equal(resolveTfrIdFromMacroName("FIM CARREGAMENTO KM:1"), 1533263);
   assert.equal(resolveTfrIdFromMacroName("MENSAGEM LIVRE: TUDO CERTO"), 1533259);
   assert.equal(resolveTfrIdFromMacroName("PARADA PARA ALIMENTACAO"), 1533270);
+});
+
+test("readPortalXlsMacroRows: formato Bittruck (Macro Mensagem) e portal clássico", () => {
+  const serial = excelSerialFor(2026, 12, 1, 7, 51, 55);
+
+  const bitWb = XLSX.utils.book_new();
+  const bitSheet = XLSX.utils.aoa_to_sheet([
+    [
+      "Motorista",
+      "CPF",
+      "Placa",
+      "Data Hora Inicial",
+      "Localização Inicial",
+      "Odometro Inicial",
+      "Macro Mensagem",
+      "Função",
+    ],
+    ["JOAO TESTE", "123", "FDC3983", serial, "SP - BOTUCATU - Próx. Rua A", 310882, "REINICIO DE VIAGEM", "Direção"],
+    ["JOAO TESTE", "123", "FDC3983", serial + 0.01, "SP - BOTUCATU - Próx. Rua B", 310887, "", "Descanso"],
+  ]);
+  XLSX.utils.book_append_sheet(bitWb, bitSheet, "Sheet");
+  const bitBuf = XLSX.write(bitWb, { type: "buffer", bookType: "xls" }) as Buffer;
+  const bit = readPortalXlsMacroRows(Buffer.from(bitBuf));
+  assert.equal(bit.format, "bitruck");
+  assert.equal(bit.rows.length, 1);
+  assert.equal(String(bit.rows[0]!.tipoMensagem), "Macro");
+  assert.equal(String(bit.rows[0]!.descricao), "REINICIO DE VIAGEM");
+  const bitNorm = normalizeXlsMacroRows(bit.rows);
+  assert.equal(bitNorm.stats.rowsAcceptedMacros, 1);
+  assert.equal(bitNorm.items[0]!.placa, "FDC3983");
+
+  const portalWb = XLSX.utils.book_new();
+  const portalSheet = XLSX.utils.aoa_to_sheet([
+    ["Placa", "Sentido", "Data", "Hora", "Localização", "Descrição", "Tipo Mensagem", "Log ?"],
+    [
+      "UEB2J61",
+      "Veículo -> Central",
+      serial,
+      serial,
+      "SP - SJC - Rua X",
+      "INICIO DE VIAGEM",
+      "Macro",
+      "NÃO",
+    ],
+  ]);
+  XLSX.utils.book_append_sheet(portalWb, portalSheet, "Sheet");
+  const portalBuf = XLSX.write(portalWb, { type: "buffer", bookType: "xls" }) as Buffer;
+  const portal = readPortalXlsMacroRows(Buffer.from(portalBuf));
+  assert.equal(portal.format, "portal");
+  assert.equal(portal.rows.length, 1);
+  assert.equal(String(portal.rows[0]!.tipoMensagem), "Macro");
 });
 
 test("m_id sintético estável na faixa reservada e dedupe composto", () => {

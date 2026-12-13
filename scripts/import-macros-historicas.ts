@@ -49,6 +49,7 @@ interface FileReport {
   sha256: string;
   byteSize: number;
   status: "dry_run" | "skipped_ledger" | "imported" | "error" | "no_macros" | "all_filtered";
+  format: "portal" | "bitruck" | null;
   stats: ParseXlsMacroStats | null;
   inserted: number;
   skipped: number;
@@ -320,6 +321,7 @@ async function processFile(
     sha256,
     byteSize,
     status: "dry_run",
+    format: null,
     stats: null,
     inserted: 0,
     skipped: 0,
@@ -342,12 +344,13 @@ async function processFile(
       }
     }
 
-    const { rows } = readPortalXlsMacroRows(buf);
+    const { rows, format } = readPortalXlsMacroRows(buf);
     const { items, stats } = normalizeXlsMacroRows(rows, { skipFromIso });
     const period = summarizePeriodFromItems(items);
     stats.periodStartIso = stats.periodStartIso ?? period.periodStartIso;
     stats.periodEndIso = stats.periodEndIso ?? period.periodEndIso;
     base.stats = stats;
+    base.format = format;
 
     if (items.length === 0) {
       // Em --apply, "dry_run" era enganoso: o apply rodou, mas o corte/filtro zerou o lote.
@@ -506,6 +509,7 @@ async function main(): Promise<void> {
           file: report.relativePath,
           sha256: report.sha256.slice(0, 12) + "…",
           status: report.status,
+          format: report.format,
           bytes: report.byteSize,
           plates: report.stats?.plates ?? [],
           rowsTotal: report.stats?.rowsTotal ?? 0,
