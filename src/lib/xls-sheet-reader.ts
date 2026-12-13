@@ -1,7 +1,8 @@
 import * as XLSX from "xlsx";
 import type { XlsMacroRawRow } from "./xls-macro-import";
 
-const HEADER_ALIASES: Record<keyof XlsMacroRawRow, string[]> = {
+/** Portal TrucksControl export (mensagem a mensagem). */
+const PORTAL_HEADER_ALIASES: Record<keyof XlsMacroRawRow, string[]> = {
   placa: ["placa"],
   sentido: ["sentido"],
   data: ["data"],
@@ -16,6 +17,30 @@ const HEADER_ALIASES: Record<keyof XlsMacroRawRow, string[]> = {
   longitude: ["longitude"],
 };
 
+/**
+ * Relatório Bittruck / jornada (segmentos com coluna Macro Mensagem).
+ * Mapeado para o mesmo XlsMacroRawRow do portal.
+ */
+const BITRUCK_FIELD_ALIASES: Record<string, string[]> = {
+  placa: ["placa"],
+  dataHoraInicial: ["data hora inicial", "data/hora inicial", "datahora inicial"],
+  localizacaoInicial: [
+    "localizacao inicial",
+    "localização inicial",
+    "localizaçao inicial",
+  ],
+  macroMensagem: ["macro mensagem", "macromensagem"],
+  odometroInicial: [
+    "odometro inicial",
+    "odômetro inicial",
+    "hodometro inicial",
+    "hodômetro inicial",
+  ],
+  velMedia: ["vel. media (km/h)", "vel. média (km/h)", "vel media (km/h)", "velocidade media"],
+};
+
+export type XlsMacroSheetFormat = "portal" | "bitruck";
+
 function normHeader(raw: unknown): string {
   return String(raw ?? "")
     .trim()
@@ -24,54 +49,44 @@ function normHeader(raw: unknown): string {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-function mapHeaders(headerRow: unknown[]): Partial<Record<keyof XlsMacroRawRow, number>> {
+function findCol(normalized: string[], aliases: string[]): number | undefined {
+  const idx = normalized.findIndex((h) => aliases.includes(h));
+  return idx >= 0 ? idx : undefined;
+}
+
+function mapPortalHeaders(headerRow: unknown[]): Partial<Record<keyof XlsMacroRawRow, number>> {
   const map: Partial<Record<keyof XlsMacroRawRow, number>> = {};
   const normalized = headerRow.map(normHeader);
-  for (const [field, aliases] of Object.entries(HEADER_ALIASES) as Array<
+  for (const [field, aliases] of Object.entries(PORTAL_HEADER_ALIASES) as Array<
     [keyof XlsMacroRawRow, string[]]
   >) {
-    const idx = normalized.findIndex((h) => aliases.includes(h));
-    if (idx >= 0) map[field] = idx;
+    const idx = findCol(normalized, aliases);
+    if (idx !== undefined) map[field] = idx;
   }
   return map;
 }
 
-/**
- * Reads a TrucksControl portal .xls/.xlsx buffer into raw row objects (no PII logging).
- * Uses numeric Excel serials for dates (cellDates: false) for stable BRT conversion.
- */
-export function readPortalXlsMacroRows(buf: Buffer): {
-  rows: XlsMacroRawRow[];
-  sheetName: string;
-  headersFound: string[];
-} {
-  const workbook = XLSX.read(buf, {
-    type: "buffer",
-    cellDates: false,
-    raw: true,
-  });
-  const sheetName = workbook.SheetNames[0] ?? "Sheet";
-  const sheet = workbook.Sheets[sheetName];
-  if (!sheet) {
-    return { rows: [], sheetName, headersFound: [] };
-  }
+function detectFormat(headerRow: unknown[]): XlsMacroSheetFormat | null {
+  const normalized = headerRow.map(normHeader);
+  const hasPortal =
+    findCol(normalized, PORTAL_HEADER_ALIASES.placa) !== undefined &&
+    findCol(normalized, PORTAL_HEADER_ALIASES.data) !== undefined &&
+    findCol(normalized, PORTAL_HEADER_ALIASES.tipoMensagem) !== undefined;
+  if (hasPortal) return "portal";
 
-  const matrix = XLSX.utils.sheet_to_json<(string | number | null)[]>(sheet, {
-    header: 1,
-    raw: true,
-    defval: null,
-  }) as unknown[][];
+  const hasBitruck =
+    findCol(normalized, BITRUCK_FIELD_ALIASES.placa!) !== undefined &&
+    findCol(normalized, BITRUCK_FIELD_ALIASES.dataHoraInicial!) !== undefined &&
+    findCol(normalized, BITRUCK_FIELD_ALIASES.macroMensagem!) !== undefined;
+  if (hasBitruck) return "bitruck";
+  return null;
+}
 
-  if (matrix.length < 2) {
-    return { rows: [], sheetName, headersFound: [] };
-  }
-
-  const headerRow = matrix[0] ?? [];
-  const col = mapHeaders(headerRow);
+function readPortalRows(matrix: unknown[][], headerRow: unknown[]): XlsMacroRawRow[] {
+  const col = mapPortalHeaders(headerRow);
   if (col.placa === undefined || col.tipoMensagem === undefined || col.data === undefined) {
     throw new Error("Cabecalho XLS inesperado: precisa de Placa, Data e Tipo Mensagem.");
   }
-
   const rows: XlsMacroRawRow[] = [];
   for (let r = 1; r < matrix.length; r++) {
     const line = matrix[r] ?? [];
@@ -95,10 +110,97 @@ export function readPortalXlsMacroRows(buf: Buffer): {
       longitude: get("longitude"),
     });
   }
+  return rows;
+}
+
+function readBitruckRows(matrix: unknown[][], headerRow: unknown[]): XlsMacroRawRow[] {
+  const normalized = headerRow.map(normHeader);
+  const placaIdx = findCol(normalized, BITRUCK_FIELD_ALIASES.placa!);
+  const dtIdx = findCol(normalized, BITRUCK_FIELD_ALIASES.dataHoraInicial!);
+  const macIdx = findCol(normalized, BITRUCK_FIELD_ALIASES.macroMensagem!);
+  const locIdx = findCol(normalized, BITRUCK_FIELD_ALIASES.localizacaoInicial!);
+  const odmIdx = findCol(normalized, BITRUCK_FIELD_ALIASES.odometroInicial!);
+  const velIdx = findCol(normalized, BITRUCK_FIELD_ALIASES.velMedia!);
+
+  if (placaIdx === undefined || dtIdx === undefined || macIdx === undefined) {
+    throw new Error(
+      "Cabecalho Bittruck inesperado: precisa de Placa, Data Hora Inicial e Macro Mensagem."
+    );
+  }
+
+  const rows: XlsMacroRawRow[] = [];
+  for (let r = 1; r < matrix.length; r++) {
+    const line = matrix[r] ?? [];
+    if (!line.length) continue;
+    const macro = line[macIdx];
+    // Segmentos sem macro não entram (não inventar Tipo Mensagem).
+    if (macro === null || macro === undefined || String(macro).trim() === "") continue;
+
+    rows.push({
+      placa: line[placaIdx] ?? null,
+      sentido: null,
+      data: line[dtIdx] ?? null,
+      hora: null,
+      localizacao: locIdx === undefined ? null : (line[locIdx] ?? null),
+      descricao: macro,
+      velocidade: velIdx === undefined ? null : (line[velIdx] ?? null),
+      hodometro: odmIdx === undefined ? null : (line[odmIdx] ?? null),
+      // Força caminho de macro no normalizer (formato Bittruck não tem Tipo Mensagem).
+      tipoMensagem: "Macro",
+      log: null,
+      latitude: null,
+      longitude: null,
+    });
+  }
+  return rows;
+}
+
+/**
+ * Reads a TrucksControl portal .xls/.xlsx or Bittruck macros report into raw rows (no PII logging).
+ * Uses numeric Excel serials for dates (cellDates: false) for stable BRT conversion.
+ */
+export function readPortalXlsMacroRows(buf: Buffer): {
+  rows: XlsMacroRawRow[];
+  sheetName: string;
+  headersFound: string[];
+  format: XlsMacroSheetFormat;
+} {
+  const workbook = XLSX.read(buf, {
+    type: "buffer",
+    cellDates: false,
+    raw: true,
+  });
+  const sheetName = workbook.SheetNames[0] ?? "Sheet";
+  const sheet = workbook.Sheets[sheetName];
+  if (!sheet) {
+    return { rows: [], sheetName, headersFound: [], format: "portal" };
+  }
+
+  const matrix = XLSX.utils.sheet_to_json<(string | number | null)[]>(sheet, {
+    header: 1,
+    raw: true,
+    defval: null,
+  }) as unknown[][];
+
+  if (matrix.length < 2) {
+    return { rows: [], sheetName, headersFound: [], format: "portal" };
+  }
+
+  const headerRow = matrix[0] ?? [];
+  const headersFound = headerRow.map((h) => String(h ?? "").trim()).filter(Boolean);
+  const format = detectFormat(headerRow);
+  if (!format) {
+    throw new Error(
+      "Cabecalho XLS inesperado: use export do portal (Placa/Data/Tipo Mensagem) ou Bittruck (Placa/Data Hora Inicial/Macro Mensagem)."
+    );
+  }
+
+  const rows = format === "portal" ? readPortalRows(matrix, headerRow) : readBitruckRows(matrix, headerRow);
 
   return {
     rows,
     sheetName,
-    headersFound: headerRow.map((h) => String(h ?? "").trim()).filter(Boolean),
+    headersFound,
+    format,
   };
 }
