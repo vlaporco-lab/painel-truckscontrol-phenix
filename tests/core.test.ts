@@ -51,9 +51,14 @@ import crypto from "node:crypto";
 import { sql, withTrySyncLock } from "../src/lib/db.ts";
 import {
   CB_COLLECTION_LAG_WARN_MINUTES,
+  CB_SUSPICIOUS_MID_AVG_GAP,
+  CB_SUSPICIOUS_MID_SPAN,
+  CB_ZERO_ITEMS_LAG_RETRY_MINUTES,
   computeCbCollectionLagMinutes,
+  detectMensagemCbAnomaly,
   getCriticalSyncWarning,
   getMessageRetentionDays,
+  mergeMensagemCbBatches,
   recordEndpointError,
   recordEndpointSuccess,
   resolveMensagemCbCursor,
@@ -65,6 +70,7 @@ import {
   upsertPendingVehiclesBatch,
 } from "../src/lib/sync-service.ts";
 import { SYNTHETIC_MID_BASE } from "../src/lib/xls-macro-import.ts";
+import type { ParsedTcMessage } from "../src/lib/truckscontrol.ts";
 
 test("computeCbCollectionLagMinutes: só com last_status=ok", () => {
   const now = Date.parse("2026-12-12T12:00:00.000Z");
@@ -78,6 +84,117 @@ test("computeCbCollectionLagMinutes: só com last_status=ok", () => {
     20
   );
   assert.ok(CB_COLLECTION_LAG_WARN_MINUTES === 15);
+});
+
+test("detectMensagemCbAnomaly: quietude curta não é anomalia; lag+zero sim", () => {
+  assert.equal(
+    detectMensagemCbAnomaly({
+      fromMid: 100,
+      maxMid: 100,
+      itemCount: 0,
+      fleetActive: true,
+      lagMinutes: 0,
+    }).anomalous,
+    false
+  );
+  assert.equal(
+    detectMensagemCbAnomaly({
+      fromMid: 100,
+      maxMid: 100,
+      itemCount: 0,
+      fleetActive: true,
+      lagMinutes: CB_ZERO_ITEMS_LAG_RETRY_MINUTES,
+    }).reasons.includes("zero_items_active_fleet"),
+    true
+  );
+  assert.equal(
+    detectMensagemCbAnomaly({
+      fromMid: 100,
+      maxMid: 100,
+      itemCount: 0,
+      fleetActive: true,
+      lagMinutes: CB_COLLECTION_LAG_WARN_MINUTES,
+    }).reasons.includes("zero_items_high_lag"),
+    true
+  );
+  assert.equal(
+    detectMensagemCbAnomaly({
+      fromMid: 100,
+      maxMid: 100,
+      itemCount: 0,
+      fleetActive: false,
+      lagMinutes: 20,
+    }).anomalous,
+    false
+  );
+});
+
+test("detectMensagemCbAnomaly: salto suspeito de mId", () => {
+  const fromMid = 1_000;
+  const maxMid = fromMid + CB_SUSPICIOUS_MID_SPAN;
+  const itemCount = Math.max(1, Math.floor(CB_SUSPICIOUS_MID_SPAN / CB_SUSPICIOUS_MID_AVG_GAP));
+  // densidade exatamente no limiar → anomalia
+  const hit = detectMensagemCbAnomaly({
+    fromMid,
+    maxMid,
+    itemCount,
+    fleetActive: true,
+    lagMinutes: 0,
+  });
+  assert.equal(hit.anomalous, true);
+  assert.ok(hit.reasons.includes("suspicious_mid_jump"));
+
+  // muitos itens no mesmo span → densidade baixa o bastante para NÃO ser salto
+  const dense = detectMensagemCbAnomaly({
+    fromMid,
+    maxMid,
+    itemCount: CB_SUSPICIOUS_MID_SPAN,
+    fleetActive: true,
+    lagMinutes: 0,
+  });
+  assert.equal(dense.anomalous, false);
+});
+
+test("mergeMensagemCbBatches: dedupe por mId e soma duração", () => {
+  const stub = (mId: number): ParsedTcMessage =>
+    ({
+      mId,
+      veiId: 1,
+      dtIso: "2026-12-16T10:00:00.000-03:00",
+      dtIncIso: null,
+      tpMsg: 3,
+      ori: null,
+      lat: null,
+      lon: null,
+      mun: null,
+      uf: null,
+      rod: null,
+      rua: null,
+      vel: null,
+      evt4: null,
+      odm: null,
+      rpm: null,
+      bat: null,
+      motId: null,
+      motNome: null,
+      tfrId: 1533267,
+      dMac: "REINICIO",
+      evt54: false,
+      evt59: false,
+      mLog: false,
+      evtJson: {},
+    }) as ParsedTcMessage;
+
+  const merged = mergeMensagemCbBatches(
+    [
+      { items: [stub(10), stub(11)], maxMid: 11, durationMs: 100 },
+      { items: [stub(11), stub(12)], maxMid: 12, durationMs: 50 },
+    ],
+    9
+  );
+  assert.equal(merged.items.length, 3);
+  assert.equal(merged.maxMid, 12);
+  assert.equal(merged.durationMs, 150);
 });
 
 test("computeVehicleIdleAndSpeed: exclui tpMsg=3 (vel=-1, evt4=-1) e aplica teto de gap de 15 min", () => {

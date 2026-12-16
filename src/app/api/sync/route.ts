@@ -85,6 +85,10 @@ export async function POST(request: Request) {
       cbCollectionLagMinutes: status.cbCollectionLagMinutes,
       cbCollectionLagWarning: status.cbCollectionLagWarning,
       ultimoMid: status.ultimoMid,
+      cbAnomaly: Boolean(result.cbAnomaly),
+      cbAnomalyReasons: result.cbAnomalyReasons ?? [],
+      cbAnomalyRetries: result.cbAnomalyRetries ?? 0,
+      cbAnomalyPersisted: Boolean(result.cbAnomalyPersisted),
     });
   } catch {
     return jsonNoStore(
