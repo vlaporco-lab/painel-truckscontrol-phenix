@@ -27,13 +27,18 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "keepalive = 1 sync; loop = laço ~90s por ~40 min (repo público recomendado)"
+        description: "keepalive = 1 sync; seed_cb_cursor = seed ultimoMid; loop = laço ~90s por ~40 min"
         required: true
         default: loop
         type: choice
         options:
           - keepalive
+          - seed_cb_cursor
           - loop
+      seed_mid:
+        description: "Só para seed_cb_cursor (mId real TC, undershoot)"
+        required: false
+        default: "191686788002"
   repository_dispatch:
     types: [tc-sync]
 
@@ -88,6 +93,57 @@ jobs:
               "cbCollectionLagMinutes": data.get("cbCollectionLagMinutes"),
               "cbCollectionLagWarning": bool(data.get("cbCollectionLagWarning")),
               "ultimoMid": data.get("ultimoMid"),
+          }, ensure_ascii=False))
+          PY
+          if [ "${HTTP_CODE}" != "200" ]; then
+            exit 1
+          fi
+
+  seed-cb-cursor:
+    # Ops: seed RequestMensagemCB.ultimo_mid (Bearer cron only).
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'seed_cb_cursor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: POST /api/sync seed_cb_cursor
+        env:
+          TC_CRON_SECRET: ${{ secrets.TC_CRON_SECRET }}
+          SYNC_ENDPOINT: https://frota-truckscontrol.apps.grok.bot/api/sync
+          SEED_MID: ${{ github.event.inputs.seed_mid }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TC_CRON_SECRET}" ]; then
+            echo "Erro: secret TC_CRON_SECRET não configurado no repositório." >&2
+            exit 1
+          fi
+          if [ -z "${SEED_MID}" ]; then
+            echo "Erro: seed_mid vazio." >&2
+            exit 1
+          fi
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "${BODY_FILE}"' EXIT
+          HTTP_CODE="$(
+            curl -sS -o "${BODY_FILE}" -w "%{http_code}" \
+              --max-time 30 \
+              -X POST \
+              -H "Authorization: Bearer ${TC_CRON_SECRET}" \
+              -H "Content-Type: application/json" \
+              -H "Accept: application/json" \
+              -d "{\"action\":\"seed_cb_cursor\",\"ultimoMid\":\"${SEED_MID}\",\"clearCooldown\":true}" \
+              "${SYNC_ENDPOINT}"
+          )"
+          echo "Seed HTTP status: ${HTTP_CODE}"
+          python3 - "${BODY_FILE}" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          print("Seed summary:", json.dumps({
+              "ok": bool(data.get("ok")),
+              "action": data.get("action"),
+              "previousUltimoMid": data.get("previousUltimoMid"),
+              "newUltimoMid": data.get("newUltimoMid"),
+              "ultimoMid": data.get("ultimoMid"),
+              "error": data.get("error"),
           }, ensure_ascii=False))
           PY
           if [ "${HTTP_CODE}" != "200" ]; then
