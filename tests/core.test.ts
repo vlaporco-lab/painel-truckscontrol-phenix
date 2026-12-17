@@ -56,12 +56,14 @@ import {
   CB_ZERO_ITEMS_LAG_RETRY_MINUTES,
   computeCbCollectionLagMinutes,
   detectMensagemCbAnomaly,
+  fetchMensagemCbWithAnomalyRetry,
   getCriticalSyncWarning,
   getMessageRetentionDays,
   mergeMensagemCbBatches,
   recordEndpointError,
   recordEndpointSuccess,
   resolveMensagemCbCursor,
+  seedMensagemCbCursor,
   updateEmbeddedMacroGroupsBatch,
   updateVehicleAccessoriesBatch,
   upsertActiveVehiclesBatch,
@@ -195,6 +197,158 @@ test("mergeMensagemCbBatches: dedupe por mId e soma duração", () => {
   assert.equal(merged.items.length, 3);
   assert.equal(merged.maxMid, 12);
   assert.equal(merged.durationMs, 150);
+});
+
+test("fetchMensagemCbWithAnomalyRetry: 1º lote ok + retry código 7 → persiste 1º lote", async () => {
+  const stub = (mId: number): ParsedTcMessage =>
+    ({
+      mId,
+      veiId: 1,
+      dtIso: "2026-12-16T10:00:00.000-03:00",
+      dtIncIso: null,
+      tpMsg: 3,
+      ori: null,
+      lat: null,
+      lon: null,
+      mun: null,
+      uf: null,
+      rod: null,
+      rua: null,
+      vel: null,
+      evt4: null,
+      odm: null,
+      rpm: null,
+      bat: null,
+      motId: null,
+      motNome: null,
+      tfrId: 1533267,
+      dMac: "REINICIO",
+      evt54: false,
+      evt59: false,
+      mLog: false,
+      evtJson: {},
+    }) as ParsedTcMessage;
+
+  // Salto suspeito: span alto + baixa densidade → dispara retry
+  const fromMid = 1_000;
+  const firstMax = fromMid + CB_SUSPICIOUS_MID_SPAN;
+  const sparseCount = Math.max(
+    1,
+    Math.floor(CB_SUSPICIOUS_MID_SPAN / CB_SUSPICIOUS_MID_AVG_GAP)
+  );
+  const firstItems = Array.from({ length: sparseCount }, (_, i) =>
+    stub(fromMid + 1 + i * CB_SUSPICIOUS_MID_AVG_GAP)
+  );
+
+  let calls = 0;
+  const result = await fetchMensagemCbWithAnomalyRetry({
+    fromMid,
+    lagMinutes: 0,
+    fleetActive: true,
+    maxRetries: 1,
+    fetchBatch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { items: firstItems, maxMid: firstMax, durationMs: 120 };
+      }
+      throw new TrucksControlApiError(
+        "RequestMensagemCB",
+        "7",
+        "Limite de consultas excedido"
+      );
+    },
+  });
+
+  assert.equal(calls, 2);
+  assert.equal(result.retries, 1);
+  assert.equal(result.anomalyDetected, true);
+  assert.ok(result.anomalyReasons.includes("suspicious_mid_jump"));
+  assert.ok(result.retryFailure);
+  assert.equal(result.retryFailure?.code, "7");
+  // 1º lote NÃO descartado
+  assert.equal(result.merged.items.length, sparseCount);
+  assert.equal(result.merged.maxMid, firstMax);
+  assert.equal(result.anomalyPersisted, true);
+});
+
+test("fetchMensagemCbWithAnomalyRetry: 1º fetch falha → propaga erro (sem lote)", async () => {
+  await assert.rejects(
+    () =>
+      fetchMensagemCbWithAnomalyRetry({
+        fromMid: 1,
+        lagMinutes: 20,
+        fleetActive: true,
+        fetchBatch: async () => {
+          throw new TrucksControlApiError("RequestMensagemCB", "7", "cooldown");
+        },
+      }),
+    (err: unknown) =>
+      err instanceof TrucksControlApiError && err.code === "7"
+  );
+});
+
+test("seedMensagemCbCursor: valida mid, atualiza ultimo_mid e limpa cooldown", async () => {
+  await sql(
+    `INSERT INTO tc_sync_state (
+       endpoint, ultimo_mid, cooldown_until, next_allowed_at,
+       last_status, last_error_code, last_error_message, meta_json, updated_at
+     ) VALUES (
+       'RequestMensagemCB', 1,
+       NOW() + INTERVAL '5 minutes', NOW() + INTERVAL '5 minutes',
+       'cooldown_7', '7', 'Limite excedido', '{}'::jsonb, NOW()
+     )
+     ON CONFLICT (endpoint) DO UPDATE SET
+       ultimo_mid = 1,
+       cooldown_until = NOW() + INTERVAL '5 minutes',
+       next_allowed_at = NOW() + INTERVAL '5 minutes',
+       last_status = 'cooldown_7',
+       last_error_code = '7',
+       last_error_message = 'Limite excedido',
+       meta_json = '{}'::jsonb,
+       updated_at = NOW()`
+  );
+
+  await assert.rejects(
+    () => seedMensagemCbCursor(1),
+    /ultimoMid inválido/
+  );
+  await assert.rejects(
+    () => seedMensagemCbCursor(SYNTHETIC_MID_BASE),
+    /ultimoMid inválido/
+  );
+  await assert.rejects(
+    () => seedMensagemCbCursor("not-a-number"),
+    /ultimoMid inválido/
+  );
+
+  const seedMid = 191686788002;
+  const seeded = await seedMensagemCbCursor(String(seedMid), {
+    clearCooldown: true,
+    reason: "unit_test_seed",
+  });
+  assert.equal(seeded.previousUltimoMid, "1");
+  assert.equal(seeded.newUltimoMid, String(seedMid));
+
+  const [row] = await sql<{
+    ultimo_mid: string;
+    last_status: string;
+    last_error_code: string | null;
+    cooldown_until: string | null;
+    next_allowed_at: string | null;
+    meta_json: { cursorSeed?: { toMid?: number; reason?: string; fromMid?: number } };
+  }>(
+    `SELECT ultimo_mid::text, last_status, last_error_code,
+            cooldown_until::text, next_allowed_at::text, meta_json
+     FROM tc_sync_state WHERE endpoint = 'RequestMensagemCB'`
+  );
+  assert.equal(row?.ultimo_mid, String(seedMid));
+  assert.equal(row?.last_status, "idle");
+  assert.equal(row?.last_error_code, null);
+  assert.equal(row?.cooldown_until, null);
+  assert.equal(row?.next_allowed_at, null);
+  assert.equal(row?.meta_json?.cursorSeed?.toMid, seedMid);
+  assert.equal(row?.meta_json?.cursorSeed?.fromMid, 1);
+  assert.equal(row?.meta_json?.cursorSeed?.reason, "unit_test_seed");
 });
 
 test("computeVehicleIdleAndSpeed: exclui tpMsg=3 (vel=-1, evt4=-1) e aplica teto de gap de 15 min", () => {
