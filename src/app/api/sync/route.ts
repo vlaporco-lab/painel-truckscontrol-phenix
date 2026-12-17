@@ -9,6 +9,7 @@ import {
   getCbCollectionStatus,
   recordCbLagMeta,
   runGuardedSync,
+  seedMensagemCbCursor,
 } from "@/lib/sync-service";
 
 export const dynamic = "force-dynamic";
@@ -44,9 +45,79 @@ export async function GET(request: Request) {
   }
 }
 
+async function tryParseJsonBody(
+  request: Request
+): Promise<Record<string, unknown> | null> {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.includes("application/json")) return null;
+  try {
+    const raw = await request.json();
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return raw as Record<string, unknown>;
+    }
+  } catch {
+    // corpo vazio / inválido — sync normal segue sem action
+  }
+  return null;
+}
+
 export async function POST(request: Request) {
   // Option 1: External 24/7 cron with Bearer (TC_CRON_SECRET ou TC_IMPORT_SECRET; server-to-server, no browser CSRF)
   const isCron = verifyCronBearer(request);
+
+  const body = await tryParseJsonBody(request);
+  const action = typeof body?.action === "string" ? body.action : null;
+
+  // Ops: seed do cursor RequestMensagemCB — SOMENTE Bearer cron (nunca sessão browser).
+  if (action === "seed_cb_cursor") {
+    if (!isCron) {
+      if (hasAuthorizationBearer(request)) {
+        return jsonNoStore(
+          { error: "Bearer inválido. Use TC_CRON_SECRET ou TC_IMPORT_SECRET." },
+          { status: 401 }
+        );
+      }
+      return jsonNoStore(
+        {
+          error:
+            "seed_cb_cursor exige Authorization: Bearer (TC_CRON_SECRET ou TC_IMPORT_SECRET).",
+        },
+        { status: 401 }
+      );
+    }
+
+    const ultimoMidRaw = body?.ultimoMid;
+    const clearCooldown =
+      body?.clearCooldown === undefined ? true : Boolean(body.clearCooldown);
+    const reason =
+      typeof body?.reason === "string" ? body.reason : undefined;
+
+    try {
+      const seeded = await seedMensagemCbCursor(
+        typeof ultimoMidRaw === "string" || typeof ultimoMidRaw === "number"
+          ? ultimoMidRaw
+          : "",
+        { clearCooldown, reason }
+      );
+      const status = await getCbCollectionStatus();
+      return jsonNoStore({
+        ok: true,
+        action: "seed_cb_cursor",
+        previousUltimoMid: seeded.previousUltimoMid,
+        newUltimoMid: seeded.newUltimoMid,
+        clearCooldown,
+        ultimoMid: status.ultimoMid,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Falha ao seedar cursor CB.";
+      const badInput = message.includes("ultimoMid inválido");
+      return jsonNoStore(
+        { error: message },
+        { status: badInput ? 400 : 500 }
+      );
+    }
+  }
 
   if (!isCron) {
     // Present but wrong Bearer → 401 (do not fall through to CSRF 403)

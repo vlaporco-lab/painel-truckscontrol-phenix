@@ -431,6 +431,101 @@ export async function resolveMensagemCbCursor(
   return existingMax > 1 ? existingMax : 1;
 }
 
+export interface SeedMensagemCbCursorOptions {
+  /** Default true — limpa cooldown_until / next_allowed_at (ex. código 7). */
+  clearCooldown?: boolean;
+  /** Motivo operacional gravado em meta_json.cursorSeed (sem secrets). */
+  reason?: string;
+}
+
+export interface SeedMensagemCbCursorResult {
+  previousUltimoMid: string;
+  newUltimoMid: string;
+}
+
+/**
+ * Seeds RequestMensagemCB.ultimo_mid to a real TC mid (ops recovery after cold-start).
+ * Rejects mid ≤ 1 and synthetic XLS range (≥ SYNTHETIC_MID_BASE).
+ */
+export async function seedMensagemCbCursor(
+  mid: number | string,
+  options?: SeedMensagemCbCursorOptions
+): Promise<SeedMensagemCbCursorResult> {
+  const raw = typeof mid === "string" ? mid.trim() : mid;
+  const parsed = typeof raw === "string" ? Number(raw) : Number(raw);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed <= 1 ||
+    parsed >= SYNTHETIC_MID_BASE
+  ) {
+    throw new Error(
+      `ultimoMid inválido: informe inteiro > 1 e < ${SYNTHETIC_MID_BASE} (não sintético XLS).`
+    );
+  }
+
+  const clearCooldown = options?.clearCooldown !== false;
+  const reason =
+    options?.reason?.trim() || "post_revive_cold_start_code7_loop";
+
+  const existing = await sql<{ ultimo_mid: string }>(
+    `SELECT ultimo_mid::text FROM tc_sync_state WHERE endpoint = 'RequestMensagemCB' LIMIT 1`
+  );
+  const previousUltimoMid = existing[0]?.ultimo_mid ?? "1";
+  const newUltimoMid = String(Math.trunc(parsed));
+
+  const cursorSeed = {
+    cursorSeed: {
+      atIso: new Date().toISOString(),
+      fromMid: Number(previousUltimoMid) || 1,
+      toMid: Math.trunc(parsed),
+      reason,
+    },
+  };
+
+  if (clearCooldown) {
+    await sql(
+      `INSERT INTO tc_sync_state (
+         endpoint, ultimo_mid, cooldown_until, next_allowed_at,
+         last_status, last_error_code, last_error_message, meta_json, updated_at
+       )
+       VALUES (
+         'RequestMensagemCB', $1::bigint, NULL, NULL,
+         'idle', NULL, NULL, $2::jsonb, NOW()
+       )
+       ON CONFLICT (endpoint) DO UPDATE SET
+         ultimo_mid = EXCLUDED.ultimo_mid,
+         cooldown_until = NULL,
+         next_allowed_at = NULL,
+         last_status = 'idle',
+         last_error_code = NULL,
+         last_error_message = NULL,
+         meta_json = COALESCE(tc_sync_state.meta_json, '{}'::jsonb) || EXCLUDED.meta_json,
+         updated_at = NOW()`,
+      [newUltimoMid, JSON.stringify(cursorSeed)]
+    );
+  } else {
+    await sql(
+      `INSERT INTO tc_sync_state (
+         endpoint, ultimo_mid, last_status, last_error_code, last_error_message,
+         meta_json, updated_at
+       )
+       VALUES (
+         'RequestMensagemCB', $1::bigint, 'idle', NULL, NULL, $2::jsonb, NOW()
+       )
+       ON CONFLICT (endpoint) DO UPDATE SET
+         ultimo_mid = EXCLUDED.ultimo_mid,
+         last_status = 'idle',
+         last_error_code = NULL,
+         last_error_message = NULL,
+         meta_json = COALESCE(tc_sync_state.meta_json, '{}'::jsonb) || EXCLUDED.meta_json,
+         updated_at = NOW()`,
+      [newUltimoMid, JSON.stringify(cursorSeed)]
+    );
+  }
+
+  return { previousUltimoMid, newUltimoMid };
+}
+
 function canRunEndpoint(state: SyncStateRow | null, nowMs: number): { ok: true } | { ok: false; reason: string } {
   if (!state) return { ok: true };
   if (state.cooldown_until) {
@@ -601,11 +696,17 @@ export function detectMensagemCbAnomaly(
   return { anomalous: reasons.length > 0, reasons };
 }
 
+export interface MensagemCbFetchBatch {
+  items: ParsedTcMessage[];
+  maxMid: number;
+  durationMs: number;
+}
+
 /** Mescla lotes CB por mId (retry no mesmo ciclo). */
 export function mergeMensagemCbBatches(
-  batches: Array<{ items: ParsedTcMessage[]; maxMid: number; durationMs: number }>,
+  batches: Array<MensagemCbFetchBatch>,
   fromMid: number
-): { items: ParsedTcMessage[]; maxMid: number; durationMs: number } {
+): MensagemCbFetchBatch {
   const byMid = new Map<number, ParsedTcMessage>();
   let maxMid = Math.max(1, Math.floor(fromMid));
   let durationMs = 0;
@@ -618,6 +719,116 @@ export function mergeMensagemCbBatches(
     if (batch.maxMid > maxMid) maxMid = batch.maxMid;
   }
   return { items: Array.from(byMid.values()), maxMid, durationMs };
+}
+
+export interface MensagemCbRetryFailure {
+  code: string;
+  message: string;
+}
+
+export interface FetchMensagemCbWithAnomalyRetryResult {
+  merged: MensagemCbFetchBatch;
+  /** Anomalia no 1º lote (antes do retry). */
+  anomalyDetected: boolean;
+  anomalyReasons: MensagemCbAnomalyReason[];
+  /** true se a anomalia ainda vale após retry(s) bem-sucedidos. */
+  anomalyPersisted: boolean;
+  retries: number;
+  /**
+   * Se o 1º fetch ok e o retry lançar (ex. código 7), o 1º lote é mantido
+   * e este campo descreve a falha — NÃO descartar o lote.
+   */
+  retryFailure: MensagemCbRetryFailure | null;
+}
+
+/**
+ * 1º fetch CB + retry em anomalia no mesmo ciclo.
+ * Se o retry falhar após 1º lote ok, persiste o 1º lote (não rethrow).
+ */
+export async function fetchMensagemCbWithAnomalyRetry(options: {
+  fromMid: number;
+  lagMinutes: number | null;
+  fleetActive: boolean;
+  maxRetries?: number;
+  withinBudget?: () => boolean;
+  fetchBatch: (fromMid: number) => Promise<MensagemCbFetchBatch>;
+}): Promise<FetchMensagemCbWithAnomalyRetryResult> {
+  const fromMid = Math.max(1, Math.floor(options.fromMid));
+  const maxRetries = options.maxRetries ?? CB_ANOMALY_MAX_RETRIES;
+  const withinBudget = options.withinBudget ?? (() => true);
+
+  const batches: MensagemCbFetchBatch[] = [];
+  batches.push(await options.fetchBatch(fromMid));
+
+  let merged = mergeMensagemCbBatches(batches, fromMid);
+  let anomaly = detectMensagemCbAnomaly({
+    fromMid,
+    maxMid: merged.maxMid,
+    itemCount: merged.items.length,
+    fleetActive: options.fleetActive,
+    lagMinutes: options.lagMinutes,
+  });
+  const firstReasons = anomaly.reasons;
+  let retries = 0;
+  let retryFailure: MensagemCbRetryFailure | null = null;
+
+  while (anomaly.anomalous && retries < maxRetries && withinBudget()) {
+    retries += 1;
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "tc_cb_anomaly_retry",
+        reasons: anomaly.reasons,
+        attempt: retries,
+        fromMid,
+        itemCount: merged.items.length,
+        maxMid: merged.maxMid,
+        lagMinutes: options.lagMinutes,
+      })
+    );
+    try {
+      batches.push(await options.fetchBatch(fromMid));
+      merged = mergeMensagemCbBatches(batches, fromMid);
+      anomaly = detectMensagemCbAnomaly({
+        fromMid,
+        maxMid: merged.maxMid,
+        itemCount: merged.items.length,
+        fleetActive: options.fleetActive,
+        lagMinutes: options.lagMinutes,
+      });
+    } catch (err) {
+      // Fix #20 mitigação: 1º lote ok + retry código 7 → não descartar o 1º lote.
+      const code = err instanceof TrucksControlApiError ? err.code : "ERR";
+      const message =
+        err instanceof Error
+          ? err.message.slice(0, 220)
+          : "Falha no retry RequestMensagemCB.";
+      retryFailure = { code, message };
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          event: "tc_cb_anomaly_retry_failed_persist_first",
+          reasons: firstReasons,
+          attempt: retries,
+          fromMid,
+          firstItemCount: batches[0]?.items.length ?? 0,
+          firstMaxMid: batches[0]?.maxMid ?? fromMid,
+          retryCode: code,
+        })
+      );
+      merged = mergeMensagemCbBatches([batches[0]!], fromMid);
+      break;
+    }
+  }
+
+  return {
+    merged,
+    anomalyDetected: firstReasons.length > 0,
+    anomalyReasons: anomaly.anomalous ? anomaly.reasons : firstReasons,
+    anomalyPersisted: anomaly.anomalous || retryFailure !== null,
+    retries,
+    retryFailure,
+  };
 }
 
 export function computeCbCollectionLagMinutes(
@@ -844,82 +1055,46 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
             Date.now()
           );
 
-          const batches: Array<{
-            items: ParsedTcMessage[];
-            maxMid: number;
-            durationMs: number;
-          }> = [];
-          batches.push(await fetchMessagesCB(lastMid));
-
-          let merged = mergeMensagemCbBatches(batches, lastMid);
-          let anomaly = detectMensagemCbAnomaly({
+          // Retry em anomalia; se retry falhar (ex. código 7), persiste o 1º lote.
+          const cbFetch = await fetchMensagemCbWithAnomalyRetry({
             fromMid: lastMid,
-            maxMid: merged.maxMid,
-            itemCount: merged.items.length,
-            fleetActive: true,
             lagMinutes: lagBefore,
+            fleetActive: true,
+            maxRetries: CB_ANOMALY_MAX_RETRIES,
+            withinBudget,
+            fetchBatch: fetchMessagesCB,
           });
-          const firstReasons = anomaly.reasons;
 
-          // Retry imediato (N pequeno) no mesmo ciclo se anomalia — ainda com o mesmo cursor.
-          while (
-            anomaly.anomalous &&
-            cbAnomalyRetries < CB_ANOMALY_MAX_RETRIES &&
-            withinBudget()
-          ) {
-            cbAnomalyRetries += 1;
-            console.warn(
-              JSON.stringify({
-                level: "warn",
-                event: "tc_cb_anomaly_retry",
-                reasons: anomaly.reasons,
-                attempt: cbAnomalyRetries,
-                fromMid: lastMid,
-                itemCount: merged.items.length,
-                maxMid: merged.maxMid,
-                lagMinutes: lagBefore,
-              })
-            );
-            batches.push(await fetchMessagesCB(lastMid));
-            merged = mergeMensagemCbBatches(batches, lastMid);
-            anomaly = detectMensagemCbAnomaly({
-              fromMid: lastMid,
-              maxMid: merged.maxMid,
-              itemCount: merged.items.length,
-              fleetActive: true,
-              lagMinutes: lagBefore,
-            });
-          }
-
-          cbAnomaly = firstReasons.length > 0;
-          cbAnomalyReasons = anomaly.anomalous ? anomaly.reasons : firstReasons;
-          cbAnomalyPersisted = anomaly.anomalous;
+          cbAnomaly = cbFetch.anomalyDetected;
+          cbAnomalyReasons = cbFetch.anomalyReasons;
+          cbAnomalyRetries = cbFetch.retries;
+          cbAnomalyPersisted = cbFetch.anomalyPersisted;
 
           if (cbAnomalyPersisted) {
             console.warn(
               JSON.stringify({
                 level: "warn",
                 event: "tc_cb_anomaly_persisted",
-                reasons: anomaly.reasons,
+                reasons: cbFetch.anomalyReasons,
                 retries: cbAnomalyRetries,
                 fromMid: lastMid,
-                itemCount: merged.items.length,
-                maxMid: merged.maxMid,
+                itemCount: cbFetch.merged.items.length,
+                maxMid: cbFetch.merged.maxMid,
                 lagMinutes: lagBefore,
+                retryFailure: cbFetch.retryFailure,
               })
             );
-            // Persistência imediata do alerta (meta merge); reforçado no recordEndpointSuccess.
             await recordCbAnomalyAlert({
-              reasons: anomaly.reasons,
+              reasons: cbFetch.anomalyReasons,
               retries: cbAnomalyRetries,
               fromMid: lastMid,
-              maxMid: merged.maxMid,
-              itemCount: merged.items.length,
+              maxMid: cbFetch.merged.maxMid,
+              itemCount: cbFetch.merged.items.length,
               lagMinutes: lagBefore,
             });
           }
 
-          const { items, maxMid, durationMs } = merged;
+          const { items, maxMid, durationMs } = cbFetch.merged;
           // Não “pular” mIds: ultimo_mid = max das msgs realmente vistas neste ciclo.
           messagesInserted = await upsertMessagesBatch(items);
 
@@ -930,7 +1105,7 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
             [getMessageRetentionDays()]
           );
 
-          const anomalyMeta = cbAnomalyPersisted
+          const anomalyMeta = cbFetch.retryFailure
             ? {
                 cbAnomalyAlert: {
                   atIso: new Date().toISOString(),
@@ -941,18 +1116,39 @@ export async function runGuardedSync(options?: SyncRunOptions): Promise<SyncRunR
                   itemCount: items.length,
                   lagMinutes: lagBefore,
                 },
+                cbAnomalyRetryFailure: {
+                  atIso: new Date().toISOString(),
+                  code: cbFetch.retryFailure.code,
+                  message: cbFetch.retryFailure.message,
+                  persistedFirstBatch: true,
+                  fromMid: lastMid,
+                  maxMid,
+                  itemCount: items.length,
+                },
               }
-            : cbAnomalyRetries > 0
+            : cbAnomalyPersisted
               ? {
-                  cbAnomalyRecovered: {
+                  cbAnomalyAlert: {
                     atIso: new Date().toISOString(),
+                    reasons: cbAnomalyReasons,
                     retries: cbAnomalyRetries,
                     fromMid: lastMid,
                     maxMid,
                     itemCount: items.length,
+                    lagMinutes: lagBefore,
                   },
                 }
-              : undefined;
+              : cbAnomalyRetries > 0
+                ? {
+                    cbAnomalyRecovered: {
+                      atIso: new Date().toISOString(),
+                      retries: cbAnomalyRetries,
+                      fromMid: lastMid,
+                      maxMid,
+                      itemCount: items.length,
+                    },
+                  }
+                : undefined;
 
           await recordEndpointSuccess(
             "RequestMensagemCB",
