@@ -1,3 +1,4 @@
+import { sqlExcludeSyntheticMidnightDayCut } from "./day-cut-macros";
 import { RESOLVED_MOT_NOME_SQL } from "./driver-resolution";
 import {
   ALL_JOURNEY_FUNCTIONS,
@@ -60,6 +61,7 @@ export function buildMacrosFeedWhere(
     "v.status_espelhamento = 'ativo'",
     "m.dt >= $" + startIdx + "::timestamptz",
     "m.dt <= $" + endIdx + "::timestamptz",
+    sqlExcludeSyntheticMidnightDayCut("m"),
   ];
   const params: unknown[] = [];
 

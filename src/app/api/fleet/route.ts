@@ -1,6 +1,7 @@
 import { jsonNoStore, verifyRequestSession } from "@/lib/auth";
 import { sql } from "@/lib/db";
 import { daysUntilBrDate, formatIsoBrt } from "@/lib/date-brt";
+import { sqlExcludeSyntheticMidnightDayCut } from "@/lib/day-cut-macros";
 import { resolveJourneyFunction } from "@/lib/phenix-macros";
 import {
   ensureDataReady,
@@ -78,6 +79,7 @@ export async function GET(request: Request) {
           FROM tc_messages m
           LEFT JOIN tc_macro_items mi ON mi.tfr_id = m.tfr_id
           WHERE m.tp_msg = 3
+            AND ${sqlExcludeSyntheticMidnightDayCut("m")}
           ORDER BY m.vei_id, m.dt DESC
         )
         SELECT

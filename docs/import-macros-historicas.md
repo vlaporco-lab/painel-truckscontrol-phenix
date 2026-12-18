@@ -83,6 +83,7 @@ Valide no painel: Histórico por PLACA.
 - **Dedupe no servidor:** além de `m_id`/`dedupe_key` (XLS), o upsert também rejeita se já existir mensagem CB com o mesmo `vei_id` + `dt` + texto (`d_mac` / login). Sem isso, `m_id` sintético (8e15+) criaria duplicata visual das macros já coletadas ao vivo.
 - **Placa composta** (`AAA1B23 + CCC4D56`): usa a **primeira** placa.
 - **`m_id` sintético:** faixa reservada `8e15+` (não conflita com `mId` real da TrucksControl).
+- **Corte de dia do relatório de jornada/Bittruck:** linha importada com `mId` sintético e horário exatamente `00:00:00` BRT fica no banco, mas não aparece em Macros & Jornada, Histórico nem export, e não entra no estado de jornada. Macro real da CB às `00:00` (mId curto) continua visível.
 - **Ledger só no sucesso completo do arquivo:** se um lote falhar no meio, o arquivo não entra no ledger e pode ser reimportado.
 - **CLI — throttle e retry:** entre lotes há pausa; em HTTP 429/502/503/504 o CLI retenta com backoff.
 
