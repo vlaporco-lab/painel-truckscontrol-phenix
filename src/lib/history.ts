@@ -1,3 +1,4 @@
+import { sqlExcludeSyntheticMidnightDayCut } from "./day-cut-macros";
 import { sql } from "./db";
 import { formatIsoBrt, validateQueryDateRange } from "./date-brt";
 import {
@@ -160,7 +161,11 @@ export async function buildHistoryWhere(
   vehicleIds: number[];
 } | { ok: false; error: string }> {
   const params: unknown[] = [filters.startDate.toISOString(), filters.endDate.toISOString()];
-  const parts: string[] = ["m.dt >= $1::timestamptz", "m.dt <= $2::timestamptz"];
+  const parts: string[] = [
+    "m.dt >= $1::timestamptz",
+    "m.dt <= $2::timestamptz",
+    sqlExcludeSyntheticMidnightDayCut("m"),
+  ];
 
   let vehicleIds: number[] = [];
   if (filters.plates.length > 0) {
